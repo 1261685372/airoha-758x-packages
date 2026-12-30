@@ -1580,27 +1580,36 @@ static int cmd_npu_status(void)
 	size_t i;
 	int rc;
 	bool npu_present = true;
+	bool family_absent = false;
 
 	rc = airoha_nl_open(&nl);
 	if (rc < 0)
 		return read_error(&nl, "netlink open");
-	if (airoha_nl_resolve_family(&nl, AIROHA_NL_NPU_FAMILY, &family) < 0) {
+	rc = resolve_family_optional(&nl, AIROHA_NL_NPU_FAMILY, &family);
+	if (rc == -ENOENT) {
+		npu_present = false;
+		family_absent = true;
+		rc = 0;
+	} else if (rc < 0) {
 		read_error(&nl, "resolve " AIROHA_NL_NPU_FAMILY);
 		airoha_nl_close(&nl);
 		return 1;
 	}
 	memset(&result, 0, sizeof(result));
 
-	airoha_nl_msg_init(&msg, family, AIROHA_NPU_CMD_GET_HARTS, AIROHA_NL_VERSION, NLM_F_DUMP);
-	rc = airoha_nl_transact(&nl, &msg, npu_hart_cb, &result);
-	if (rc == -ENODEV) {
-		npu_present = false;
-		result.count = 0;
-		rc = 0;
-	} else if (rc < 0) {
-		read_error(&nl, "GET_HARTS");
-		airoha_nl_close(&nl);
-		return 1;
+	if (npu_present) {
+		airoha_nl_msg_init(&msg, family, AIROHA_NPU_CMD_GET_HARTS,
+				   AIROHA_NL_VERSION, NLM_F_DUMP);
+		rc = airoha_nl_transact(&nl, &msg, npu_hart_cb, &result);
+		if (rc == -ENODEV) {
+			npu_present = false;
+			result.count = 0;
+			rc = 0;
+		} else if (rc < 0) {
+			read_error(&nl, "GET_HARTS");
+			airoha_nl_close(&nl);
+			return 1;
+		}
 	}
 	if (npu_present) {
 		airoha_nl_msg_init(&msg, family, AIROHA_NPU_CMD_GET_MAILBOX_STATS,
@@ -1628,6 +1637,8 @@ static int cmd_npu_status(void)
 
 	if (g_json) {
 		printf("{\"ready_magic\":%" PRIu32, result.ready_magic);
+		printf(",\"family\":\"%s\"", AIROHA_NL_NPU_FAMILY);
+		printf(",\"present\":%s", npu_present ? "true" : "false");
 		if (result.have_wifi_profile)
 			printf(",\"wifi_profile\":%" PRIu32, result.wifi_profile);
 		else
@@ -1660,7 +1671,9 @@ static int cmd_npu_status(void)
 		}
 		fputs("]}\n", stdout);
 	} else {
-		if (!npu_present)
+		if (family_absent)
+			puts("NPU: absent (airoha_npu netlink family not registered)");
+		else if (!npu_present)
 			puts("NPU: absent (no active harts)");
 		printf("NPU firmware ready magic: 0x%08" PRIx32 " (%" PRIu32 ")\n",
 		       result.ready_magic, result.ready_magic);
@@ -1812,26 +1825,33 @@ static int cmd_npu_app_stats(void)
 	uint16_t family;
 	size_t i;
 	int rc;
+	bool npu_present = true;
 
 	rc = airoha_nl_open(&nl);
 	if (rc < 0)
 		return read_error(&nl, "netlink open");
-	if (airoha_nl_resolve_family(&nl, AIROHA_NL_NPU_FAMILY, &family) < 0) {
+	rc = resolve_family_optional(&nl, AIROHA_NL_NPU_FAMILY, &family);
+	if (rc == -ENOENT) {
+		npu_present = false;
+		rc = 0;
+	} else if (rc < 0) {
 		read_error(&nl, "resolve " AIROHA_NL_NPU_FAMILY);
 		airoha_nl_close(&nl);
 		return 1;
 	}
 	memset(&result, 0, sizeof(result));
-	airoha_nl_msg_init(&msg, family, AIROHA_NPU_CMD_GET_APP_STATS,
-			   AIROHA_NL_VERSION, NLM_F_DUMP);
-	rc = airoha_nl_transact(&nl, &msg, npu_app_stats_cb, &result);
-	airoha_nl_close(&nl);
-	if (rc == -ENODEV) {
-		result.count = 0;
-		rc = 0;
-	} else if (rc < 0) {
-		return read_error(&nl, "GET_APP_STATS");
+	if (npu_present) {
+		airoha_nl_msg_init(&msg, family, AIROHA_NPU_CMD_GET_APP_STATS,
+				   AIROHA_NL_VERSION, NLM_F_DUMP);
+		rc = airoha_nl_transact(&nl, &msg, npu_app_stats_cb, &result);
+		if (rc == -ENODEV) {
+			result.count = 0;
+			rc = 0;
+		} else if (rc < 0) {
+			return read_error(&nl, "GET_APP_STATS");
+		}
 	}
+	airoha_nl_close(&nl);
 
 	if (g_json) {
 		fputs("{\"apps\":[", stdout);
@@ -2123,6 +2143,37 @@ static int open_family(struct airoha_nl *nl, const char *family, uint16_t *id)
 	rc = airoha_nl_resolve_family(nl, family, id);
 	if (rc < 0)
 		return rc;
+	return 0;
+}
+
+/* Control commands for a family that a kernel module owns must not leak the
+ * raw "-ENOENT" of a bare NLMSG_ERROR; say so in words instead. */
+static int control_family_fail(struct airoha_nl *nl, int rc)
+{
+	if (rc == -ENOENT)
+		return control_fail("npu netlink unavailable: the %s family is not "
+				    "registered (is kmod-airoha-npu loaded?)",
+				    AIROHA_NL_NPU_FAMILY);
+	return control_fail("npu netlink unavailable: %s", airoha_nl_error(nl));
+}
+
+/*
+ * Resolve a family that an optional kernel module owns.  `kmod-airoha-npu`
+ * registers `airoha_npu` from npu_probe(), so a board without it leaves the
+ * family unregistered and nlctrl answers GETFAMILY with a bare
+ * NLMSG_ERROR{-ENOENT} that no extack enriches.  An absent family carries the
+ * same meaning as the -ENODEV the dumpit handlers already return, so the read
+ * commands degrade to an empty NPU table instead of failing.
+ */
+static int resolve_family_optional(struct airoha_nl *nl, const char *name, uint16_t *family)
+{
+	int rc = airoha_nl_resolve_family(nl, name, family);
+
+	if (rc < 0) {
+		airoha_nl_seterror(nl, "the %s netlink family is not registered "
+				   "(is the owning kernel module loaded?)", name);
+		return rc;
+	}
 	return 0;
 }
 
@@ -2581,7 +2632,7 @@ static int cmd_npu_set_role(int argc, char **argv)
 		return control_fail("usage: npu set-role <hart 0..7> <role 0..11|name>");
 	rc = open_family(&nl, AIROHA_NL_NPU_FAMILY, &family);
 	if (rc < 0)
-		return control_fail("npu netlink unavailable: %s", airoha_nl_error(&nl));
+		return control_family_fail(&nl, rc);
 	airoha_nl_msg_init(&msg, family, AIROHA_NPU_CMD_SET_ROLE, AIROHA_NL_VERSION, 0);
 	airoha_nl_put_u32(&msg, AIROHA_NPU_A_HART, hart);
 	airoha_nl_put_u32(&msg, AIROHA_NPU_A_ROLE, role);
@@ -2607,7 +2658,7 @@ static int cmd_npu_reset(int argc, char **argv)
 		return control_fail("usage: npu reset <hart 0..7>");
 	rc = open_family(&nl, AIROHA_NL_NPU_FAMILY, &family);
 	if (rc < 0)
-		return control_fail("npu netlink unavailable: %s", airoha_nl_error(&nl));
+		return control_family_fail(&nl, rc);
 	airoha_nl_msg_init(&msg, family, AIROHA_NPU_CMD_RESET_HART, AIROHA_NL_VERSION, 0);
 	airoha_nl_put_u32(&msg, AIROHA_NPU_A_HART, hart);
 	rc = airoha_nl_transact(&nl, &msg, NULL, NULL);
@@ -2634,7 +2685,7 @@ static int cmd_npu_set_power(int argc, char **argv)
 	on = (uint8_t)value;
 	rc = open_family(&nl, AIROHA_NL_NPU_FAMILY, &family);
 	if (rc < 0)
-		return control_fail("npu netlink unavailable: %s", airoha_nl_error(&nl));
+		return control_family_fail(&nl, rc);
 	airoha_nl_msg_init(&msg, family, AIROHA_NPU_CMD_SET_POWER, AIROHA_NL_VERSION, 0);
 	airoha_nl_put_u32(&msg, AIROHA_NPU_A_HART, hart);
 	airoha_nl_put_u8(&msg, AIROHA_NPU_A_CLOCK_ON, on);
