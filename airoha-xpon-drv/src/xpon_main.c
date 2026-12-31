@@ -943,6 +943,7 @@ int xpon_tconts_get(struct airoha_xpon_dev *p,
 	mutex_lock(&p->lock);
 	for (i = 0; i < 32; i++) {
 		out[i].channel = i;
+		out[i].alloc_id = p->tconts[i].alloc_id;
 		out[i].gem_or_llid = p->tconts[i].gem_or_llid;
 		out[i].outer_vid = p->tconts[i].outer_vid;
 		out[i].valid = p->tconts[i].valid ? 1 : 0;

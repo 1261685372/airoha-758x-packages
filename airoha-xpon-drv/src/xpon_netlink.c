@@ -409,6 +409,7 @@ static int xpon_nl_get_tconts(struct sk_buff *skb, struct genl_info *info)
 		return -ENOMEM;
 	for (i = 0; i < 32; i++) {
 		if (nla_put_u32(msg, AIROHA_XPON_A_TCONT, t[i].channel) ||
+		    nla_put_u32(msg, AIROHA_XPON_A_ALLOC_ID, t[i].alloc_id) ||
 		    nla_put_u32(msg, AIROHA_XPON_A_GEM_OR_LLID,
 				t[i].gem_or_llid) ||
 		    nla_put_u32(msg, AIROHA_XPON_A_OUTER_VID, t[i].outer_vid) ||

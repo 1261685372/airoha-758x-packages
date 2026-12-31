@@ -273,6 +273,7 @@ struct airoha_xpon_auth_snapshot {
 
 struct airoha_xpon_tcont_snapshot {
 	u32 channel;
+	u32 alloc_id;
 	u32 gem_or_llid;
 	u32 outer_vid;
 	u8 valid;
