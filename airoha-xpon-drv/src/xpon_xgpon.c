@@ -801,7 +801,7 @@ static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 
 	if (p->ploam_state == AIROHA_PLOAM_O4_RANGING) {
 		u32 sync = 0;
-		int sync_ret;
+		int sync_ret, resync_ret;
 
 		if (dst != p->onu_id || !absolute)
 			return -EINVAL;
@@ -841,6 +841,18 @@ static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 					      sync & XPON_XG_DBG_TX_SYNC_RDY,
 					      10, 3000);
 		xpon_xg_dump_key_bank_unlocked(p, "O5 entry");
+		/*
+		 * The ranging ACK sits in the PLOAMU FIFO but the MAC never
+		 * dequeues it: O5 software PLOAMu has no burst grant of its
+		 * own, so force a non-disruptive TX resync (quiesce MBI/MPI,
+		 * reload EqD, resubmit DBG_RESYNC) to re-latch upstream burst
+		 * timing and let the MAC pop the queued ACK.
+		 */
+		resync_ret = xpon_xg_tx_resync_run_unlocked(p);
+		sync_ret = readl_poll_timeout(p->xgpon + XPON_XG_DBG_RESYNC,
+					      sync,
+					      sync & XPON_XG_DBG_TX_SYNC_RDY,
+					      10, 3000);
 		ret = xpon_xg_send_ack(p, b[3], XPON_XG_ACK_OK);
 		/*
 		 * Prove the MAC actually dequeued the ACK: TX_PLOAMU /
@@ -860,8 +872,8 @@ static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 						       (fifo_st & XPON_PLOAMU_FIFO_AVAIL_MASK) >= XPON_XG_PLOAMU_WORDS,
 						       100, 50000);
 			dev_info(p->dev,
-				 "XG(S)-PON ranging ACK queued (ret=%d seq=%u): fifo_refill=%d avail=%u tx_ploamu %u->%u ack_ploamu %u->%u burst %u->%u int %08x->%08x\n",
-				 ret, b[3], drain_ret,
+				 "XG(S)-PON ranging ACK queued (ret=%d seq=%u resync=%d): fifo_refill=%d avail=%u tx_ploamu %u->%u ack_ploamu %u->%u burst %u->%u int %08x->%08x\n",
+				 ret, b[3], resync_ret, drain_ret,
 				 fifo_st & XPON_PLOAMU_FIFO_AVAIL_MASK,
 				 pre_tx, readl(p->xgpon + XPON_XG_TX_PLOAMU_CNT),
 				 pre_ack, readl(p->xgpon + XPON_XG_TX_ACK_PLOAMU_CNT),
@@ -870,8 +882,8 @@ static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 		}
 		xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_UP, 0, p->onu_id);
 		dev_info(p->dev,
-			 "XG(S)-PON Ranging_Time -> entered O5 (onu_id=%u eqd=0x%08x tx_sync=%d ack=%d kidx=0x%08x)\n",
-			 p->onu_id, eqd, sync_ret, ret,
+			 "XG(S)-PON Ranging_Time -> entered O5 (onu_id=%u eqd=0x%08x tx_sync=%d ack=%d resync=%d kidx=0x%08x)\n",
+			 p->onu_id, eqd, sync_ret, ret, resync_ret,
 			 readl(p->xgpon + XPON_XG_CUR_KIDX));
 		return ret;
 	}
