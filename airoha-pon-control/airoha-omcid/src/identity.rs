@@ -72,6 +72,9 @@ pub struct Identity {
     pub alcl_hgu: Option<bool>,
     /// Enable verbose OMCI per-frame logging (class/instance/mask/result).
     pub log_verbose: Option<bool>,
+    /// Debug cap on the MIB upload chunk count reported by MIB-UPLOAD
+    /// (0 = unlimited).  Probes OLT-side MIB walk limits during bring-up.
+    pub mib_upload_limit: Option<u16>,
     /// WAN/PON MAC address.
     pub mac: Option<[u8; 6]>,
     /// LAN base MAC address.
@@ -255,6 +258,10 @@ impl Identity {
         self.log_verbose.unwrap_or(false)
     }
 
+    pub fn mib_upload_limit(&self) -> u16 {
+        self.mib_upload_limit.unwrap_or(0)
+    }
+
     /// Return the 4-byte OMCI Vendor ID, dynamically following the first 4 bytes
     /// of the active 8-byte PON serial number when no explicit override was set.
     pub fn effective_vendor_id(&self) -> [u8; 4] {
@@ -343,6 +350,9 @@ impl Identity {
         }
         if other.log_verbose.is_some() {
             self.log_verbose = other.log_verbose;
+        }
+        if other.mib_upload_limit.is_some() {
+            self.mib_upload_limit = other.mib_upload_limit;
         }
         if other.mac.is_some() {
             self.mac = other.mac;
@@ -696,6 +706,18 @@ impl Identity {
                     return Ok(());
                 }
                 self.log_verbose = Some(parse_bool_value(value)?);
+            }
+            "mibuploadlimit" | "mib_upload_limit" => {
+                if value.is_empty() {
+                    return Ok(());
+                }
+                let v = parse_u32(value)?;
+                if v > u16::MAX as u32 {
+                    return Err(Error::InvalidInput(format!(
+                        "mib_upload_limit must be 0..=65535, got {value:?}"
+                    )));
+                }
+                self.mib_upload_limit = Some(v as u16);
             }
             "mac" | "wanmac" | "ponmac" | "boardmac" | "macaddress" | "basemac" => {
                 if value.is_empty() {

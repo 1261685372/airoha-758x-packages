@@ -1049,6 +1049,12 @@ impl MibDb {
                 self.snapshot.push(UploadChunk { class, instance, mask, data });
             }
         }
+        // Diagnostic cap: report only the first N chunks so the OLT-side MIB
+        // walk limit can be probed without trimming the MIB (0 = unlimited).
+        let limit = self.identity.mib_upload_limit();
+        if limit > 0 && self.snapshot.len() > limit {
+            self.snapshot.truncate(limit);
+        }
         u16::try_from(self.snapshot.len())
             .map_err(|_| Error::Protocol("MIB upload snapshot exceeds 65535 chunks".into()))
     }
@@ -1606,6 +1612,10 @@ impl MibDb {
     }
 
     fn handle_mib_upload(&mut self, request: &OmciMessage) -> Option<OmciMessage> {
+        // G.988 9.1.1: the ONU increments MIB data sync on every MIB upload
+        // request; latch afterwards so the uploaded snapshot carries the new
+        // sync value.
+        self.bump_mib_data_sync();
         let (result, count) = match self.latch_mib_upload() {
             Ok(count) => (RESULT_SUCCESS, count),
             Err(_) => (RESULT_PROCESSING_ERROR, 0),
@@ -2377,14 +2387,26 @@ impl DaemonRuntime {
                 } else {
                     0
                 };
+                let req_hex: String = message
+                    .content
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                let rsp_hex: String = response
+                    .content
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
                 self.log(&format!(
-                    "OMCI act={} class={} inst=0x{:04x} mask=0x{:04x} ext={} -> res={:?}",
+                    "OMCI act={} class={} inst=0x{:04x} mask=0x{:04x} ext={} req=[{}] -> res={:?} rsp=[{}]",
                     message.action,
                     message.me_class,
                     message.me_instance,
                     req_mask,
                     message.extended,
-                    response.result()
+                    req_hex,
+                    response.result(),
+                    rsp_hex
                 ));
             }
             let wire = match response.encode() {
