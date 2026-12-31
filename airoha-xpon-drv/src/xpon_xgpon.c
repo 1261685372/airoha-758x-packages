@@ -626,19 +626,34 @@ static int xpon_xg_accept_assign_onu_id(struct airoha_xpon_dev *p, const u8 *b)
 	u16 onu_id = ((u16)(b[4] & 0x03U) << 8) | b[5];
 	int ret;
 
-	if (!xpon_xg_is_bcast(p, dst))
+	if (!xpon_xg_is_bcast(p, dst)) {
+		dev_warn_ratelimited(p->dev,
+			"XG(S)-PON Assign_ONU-ID rejected: dest=%u (onu_id=%u)\n",
+			dst, p->onu_id);
 		return -EINVAL;
-	if (!xpon_xg_has_serial(p))
+	}
+	if (!xpon_xg_has_serial(p)) {
+		dev_warn_ratelimited(p->dev,
+			"XG(S)-PON Assign_ONU-ID rejected: serial unconfigured\n");
 		return -EINVAL;
-	if (memcmp(b + 6, p->auth.serial, 8) != 0)
+	}
+	if (memcmp(b + 6, p->auth.serial, 8) != 0) {
+		dev_warn_ratelimited(p->dev,
+			"XG(S)-PON Assign_ONU-ID rejected: SN mismatch, offered=%u, wire=%pM, local=%pM\n",
+			onu_id, b + 6, p->auth.serial);
 		return -EINVAL;
+	}
 
 	if (p->ploam_state == AIROHA_PLOAM_O4_RANGING ||
 	    p->ploam_state == AIROHA_PLOAM_O5_OPERATION)
 		return (p->onu_id == onu_id) ? 0 : -EINVAL;
 	if (p->ploam_state != AIROHA_PLOAM_O2_STANDBY &&
-	    p->ploam_state != AIROHA_PLOAM_O3_SERIAL)
+	    p->ploam_state != AIROHA_PLOAM_O3_SERIAL) {
+		dev_warn_ratelimited(p->dev,
+			"XG(S)-PON Assign_ONU-ID rejected: state=%u\n",
+			p->ploam_state);
 		return -EINVAL;
+	}
 
 	writel((onu_id & XPON_XG_ONU_ID_MASK) | XPON_XG_ONU_ID_VLD,
 	       p->xgpon + XPON_XG_ONU_ID);
@@ -1083,13 +1098,16 @@ void xpon_xg_handle_ploamd_unlocked(struct airoha_xpon_dev *p)
 			put_unaligned_be32(readl(p->xgpon + XPON_XG_PLOAMD_RDATA),
 					   b + i * 4);
 
+		dst = get_unaligned_be16(b);
+
 		/* Hardware places the MIC verification verdict in byte 51 bit 0. */
 		if (!(b[XPON_XG_PLOAMD_BYTES - 1] & BIT(0))) {
+			dev_warn_ratelimited(p->dev,
+				"XG(S)-PON PLOAMd MIC verdict fail: msg=0x%02x seq=%u dst=%u\n",
+				b[2], b[3], dst);
 			p->xg_ploamd_rej++;
 			continue;
 		}
-
-		dst = get_unaligned_be16(b);
 		switch (b[2]) {
 		case XPON_PLOAM_MSG_OVERHEAD_PROFILE:
 			if (dst != p->onu_id && !xpon_xg_is_bcast(p, dst))
@@ -1174,8 +1192,12 @@ void xpon_xg_handle_ploamd_unlocked(struct airoha_xpon_dev *p)
 
 		if (!ret)
 			p->xg_ploamd_ok++;
-		else
+		else {
+			dev_warn_ratelimited(p->dev,
+				"XG(S)-PON PLOAMd msg=0x%02x seq=%u dst=%u rejected (%d)\n",
+				b[2], b[3], dst, ret);
 			p->xg_ploamd_rej++;
+		}
 
 		if (fifo & XPON_XG_PLOAMD_FIFO_OVERRUN)
 			dev_warn_ratelimited(p->dev,
