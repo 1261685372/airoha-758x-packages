@@ -60,6 +60,20 @@ module_param(xgpon_o52_idle_only, bool, 0644);
 MODULE_PARM_DESC(xgpon_o52_idle_only,
 		 "Program DBG_CAP_SETTING O5.2 idle-only bit at XG(S)-PON MAC init (default true)");
 
+/*
+ * The vendor reference (Sirherobrine23 airoha tree) enters O5 with only
+ * "release MBI stops -> ACTIVATION_ST -> usleep(250-400) -> poll
+ * TX_SYNC_READY" and sends the ranging ACK without any software resync;
+ * xgs_sw_resync() runs only on the O6 recovery and tx_late IRQ paths.
+ * Clear this (xgpon_o5_resync=0) to drop the extra tx_resync_run between
+ * the TX_SYNC_READY poll and the ACK so the O4->O5 sequence matches the
+ * reference exactly.  A line-mode re-apply re-reads the param.
+ */
+static bool xgpon_o5_resync = true;
+module_param(xgpon_o5_resync, bool, 0644);
+MODULE_PARM_DESC(xgpon_o5_resync,
+		 "Run a software TX resync between TX_SYNC_READY poll and the O5 ranging ACK (default true)");
+
 static bool xpon_xg_is_bcast(const struct airoha_xpon_dev *p, u16 dst)
 {
 	return dst == XPON_XG_BROADCAST_ONU_ID ||
@@ -910,13 +924,18 @@ static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 		 * dequeues it: O5 software PLOAMu has no burst grant of its
 		 * own, so force a non-disruptive TX resync (quiesce MBI/MPI,
 		 * reload EqD, resubmit DBG_RESYNC) to re-latch upstream burst
-		 * timing and let the MAC pop the queued ACK.
+		 * timing and let the MAC pop the queued ACK.  The vendor
+		 * reference sends the ACK straight after the TX_SYNC_READY
+		 * poll (resync only on O6 recovery / tx_late IRQ); clear
+		 * xgpon_o5_resync to match that sequence.
 		 */
-		resync_ret = xpon_xg_tx_resync_run_unlocked(p);
-		sync_ret = readl_poll_timeout(p->xgpon + XPON_XG_DBG_RESYNC,
-					      sync,
-					      sync & XPON_XG_DBG_TX_SYNC_RDY,
-					      10, 3000);
+		if (READ_ONCE(xgpon_o5_resync)) {
+			resync_ret = xpon_xg_tx_resync_run_unlocked(p);
+			sync_ret = readl_poll_timeout(p->xgpon + XPON_XG_DBG_RESYNC,
+						      sync,
+						      sync & XPON_XG_DBG_TX_SYNC_RDY,
+						      10, 3000);
+		}
 		ret = xpon_xg_send_ack(p, b[3], XPON_XG_ACK_OK);
 		/*
 		 * Prove the MAC actually dequeued the ACK: TX_PLOAMU /
@@ -936,8 +955,10 @@ static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 						       (fifo_st & XPON_PLOAMU_FIFO_AVAIL_MASK) >= XPON_XG_PLOAMU_WORDS,
 						       100, 50000);
 			dev_info(p->dev,
-				 "XG(S)-PON ranging ACK queued (ret=%d seq=%u resync=%d): fifo_refill=%d avail=%u tx_ploamu %u->%u ack_ploamu %u->%u burst %u->%u int %08x->%08x\n",
-				 ret, b[3], resync_ret, drain_ret,
+				 "XG(S)-PON ranging ACK queued (ret=%d seq=%u resync=%d%s): fifo_refill=%d avail=%u tx_ploamu %u->%u ack_ploamu %u->%u burst %u->%u int %08x->%08x\n",
+				 ret, b[3], resync_ret,
+				 READ_ONCE(xgpon_o5_resync) ? "" : " (skipped, param off)",
+				 drain_ret,
 				 fifo_st & XPON_PLOAMU_FIFO_AVAIL_MASK,
 				 pre_tx, readl(p->xgpon + XPON_XG_TX_PLOAMU_CNT),
 				 pre_ack, readl(p->xgpon + XPON_XG_TX_ACK_PLOAMU_CNT),
@@ -946,8 +967,9 @@ static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 		}
 		xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_UP, 0, p->onu_id);
 		dev_info(p->dev,
-			 "XG(S)-PON Ranging_Time -> entered O5 (onu_id=%u eqd=0x%08x tx_sync=%d ack=%d resync=%d kidx=0x%08x)\n",
+			 "XG(S)-PON Ranging_Time -> entered O5 (onu_id=%u eqd=0x%08x tx_sync=%d ack=%d resync=%d%s kidx=0x%08x)\n",
 			 p->onu_id, eqd, sync_ret, ret, resync_ret,
+			 READ_ONCE(xgpon_o5_resync) ? "" : "(skipped) ",
 			 readl(p->xgpon + XPON_XG_CUR_KIDX));
 		return ret;
 	}
