@@ -99,6 +99,27 @@ MODULE_PARM_DESC(epon_wedge_sec,
 #define XPON_XG_MBI_HEALTHY_CLEAR_JIFFIES	(30UL * HZ)
 #define XPON_XG_TX_RESYNC_COOLDOWN_JIFFIES	(1UL * HZ)
 
+/* O5 operational-window sampler: read the XG MAC TX/FIFO state on demand. */
+#define XPON_O5_WINDOW_SAMPLES	24
+struct xgpon_o5_sample {
+	u32 fifo_avail;
+	u32 tx_ploamu;
+	u32 ack_ploamu;
+	u32 burst;
+	u32 rx_ploamd;
+	u32 tx_err;
+	u32 resync;
+	u32 act_st;
+	u32 cap;
+	u32 int_status;
+};
+static struct xgpon_o5_sample xg_o5_win[XPON_O5_WINDOW_SAMPLES];
+static unsigned int xg_o5_win_n;
+static unsigned int xg_o5_win_wr;
+static bool xg_o5_win_full;
+static unsigned long xg_o5_win_start_ms;
+static bool xg_o5_win_active;
+
 static bool xpon_bus_has_gdm2_recovery(const struct airoha_xpon_dev *p)
 {
 	return p && p->bus &&
@@ -1936,6 +1957,47 @@ static irqreturn_t xpon_irq_thread_fn(int irq, void *data)
 			    p->ploam_state == AIROHA_PLOAM_O5_OPERATION &&
 			    (tx_err & XPON_XG_TX_ERR_LATE_START))
 				xpon_xg_tx_resync_unlocked(p);
+			if (xg_o5_win_active &&
+			    p->ploam_state == AIROHA_PLOAM_O5_OPERATION) {
+				struct xgpon_o5_sample *s;
+				u32 act_st = readl(p->xgpon +
+						   XPON_XG_ACTIVATION_ST) &
+					     XPON_XG_ACTIVATION_ST_MASK;
+
+				if (act_st != XPON_XG_ACT_ST_O5)
+					xg_o5_win_active = false;
+				else if (!xg_o5_win_full &&
+					 xg_o5_win_n >= XPON_O5_WINDOW_SAMPLES)
+					xg_o5_win_full = true;
+				if (xg_o5_win_active) {
+					s = &xg_o5_win[xg_o5_win_wr];
+					s->fifo_avail = readl(p->xgpon +
+					  XPON_XG_PLOAMU_FIFO) &
+					 XPON_PLOAMU_FIFO_AVAIL_MASK;
+					s->tx_ploamu = readl(p->xgpon +
+							     XPON_XG_TX_PLOAMU_CNT);
+					s->ack_ploamu = readl(p->xgpon +
+							      XPON_XG_TX_ACK_PLOAMU_CNT);
+					s->burst = readl(p->xgpon +
+							 XPON_XG_TX_BURST_CNT);
+					s->rx_ploamd = readl(p->xgpon +
+							     XPON_XG_RX_PLOAMD_CNT);
+					s->tx_err = readl(p->xgpon +
+							  XPON_XG_TX_ERR_STS);
+					s->resync = readl(p->xgpon +
+							  XPON_XG_DBG_RESYNC);
+					s->act_st = act_st;
+					s->cap = readl(p->xgpon +
+						       XPON_XG_DBG_CAP_SETTING);
+					s->int_status = readl(p->xgpon +
+							      XPON_XG_INT_STATUS);
+					xg_o5_win_wr =
+						(xg_o5_win_wr + 1) %
+						XPON_O5_WINDOW_SAMPLES;
+					if (!xg_o5_win_full)
+						xg_o5_win_n++;
+				}
+			}
 			if (ev & XPON_INT_PLOAMD_RECV)
 				xpon_xg_handle_ploamd_unlocked(p);
 		}
@@ -3036,11 +3098,7 @@ static int xpon_xg_mbi_soft_reset_unlocked(struct airoha_xpon_dev *p,
 						      XPON_XG_RSP_TIME_XGPON);
 		writel(val, p->xgpon + XPON_XG_RSP_TIME);
 		xpon_xg_set_ploamu_reply_path_unlocked(p);
-		writel(readl(p->xgpon + XPON_XG_DBG_CAP_SETTING) |
-		       XPON_XG_DBG_O52_IDLE_ONLY |
-		       XPON_XG_DBG_HW_US_OMCI_MIC |
-		       XPON_XG_DBG_HW_DS_OMCI_MIC,
-		       p->xgpon + XPON_XG_DBG_CAP_SETTING);
+		xpon_xg_program_dbg_caps_unlocked(p);
 		xpon_xg_program_identity_unlocked(p);
 		if (p->onu_id && p->onu_id != XPON_XG_BROADCAST_ONU_ID) {
 			writel((p->onu_id & XPON_XG_ONU_ID_MASK) |
@@ -3710,6 +3768,70 @@ static ssize_t recovery_status_show(struct device *dev,
 	return n;
 }
 
+static ssize_t xgpon_o5_window_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct airoha_xpon_dev *p = dev_get_drvdata(dev);
+	u32 act_st;
+
+	if (!xpon_mode_is_xg(p->mode))
+		return -ENODEV;
+	if (count < 1 || buf[0] == '\n')
+		return -EINVAL;
+	if (buf[0] == '0') {
+		xg_o5_win_active = false;
+		return count;
+	}
+	if (buf[0] != '1')
+		return -EINVAL;
+
+	mutex_lock(&p->lock);
+	if (!xpon_mode_is_xg(p->mode)) {
+		mutex_unlock(&p->lock);
+		return -ENODEV;
+	}
+	act_st = readl(p->xgpon + XPON_XG_ACTIVATION_ST) &
+		 XPON_XG_ACTIVATION_ST_MASK;
+	if (act_st != XPON_XG_ACT_ST_O5) {
+		mutex_unlock(&p->lock);
+		return -EBUSY;
+	}
+	xg_o5_win_n = 0;
+	xg_o5_win_wr = 0;
+	xg_o5_win_full = false;
+	xg_o5_win_start_ms = jiffies_to_msecs(jiffies);
+	xg_o5_win_active = true;
+	mutex_unlock(&p->lock);
+	return count;
+}
+
+static ssize_t xgpon_o5_window_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct xgpon_o5_sample *s;
+	unsigned int i;
+	ssize_t n = 0;
+
+	if (!xg_o5_win_n)
+		return sysfs_emit(buf,
+				   "inactive (samples=0 start_ms=%u active=%d)\n",
+				   xg_o5_win_start_ms, xg_o5_win_active ? 1 : 0);
+	n += sysfs_emit_at(buf, n,
+			   "fifo_avail tx_ploamu ack_ploamu burst rx_ploamd tx_err resync act_st cap int_status (full=%d)\n",
+			   xg_o5_win_full ? 1 : 0);
+	for (i = 0; i < xg_o5_win_n; i++) {
+		s = &xg_o5_win[(xg_o5_win_wr + XPON_O5_WINDOW_SAMPLES -
+				xg_o5_win_n + i) % XPON_O5_WINDOW_SAMPLES];
+		n += sysfs_emit_at(buf, n,
+				   "%u %u %u %u %u 0x%08x 0x%08x %u 0x%08x 0x%08x\n",
+				   s->fifo_avail, s->tx_ploamu, s->ack_ploamu,
+				   s->burst, s->rx_ploamd, s->tx_err,
+				   s->resync, s->act_st, s->cap, s->int_status);
+	}
+	return n;
+}
+
 static DEVICE_ATTR_WO(omci_msk);
 static DEVICE_ATTR_RO(ploam_state);
 static DEVICE_ATTR_RO(epon_reopen_count);
@@ -3724,6 +3846,7 @@ static DEVICE_ATTR_RO(xgpon_tx_resyncs);
 static DEVICE_ATTR_RO(xgpon_fifo_err_latched);
 static DEVICE_ATTR_RO(tx_timeouts);
 static DEVICE_ATTR_RO(recovery_status);
+static DEVICE_ATTR_RW(xgpon_o5_window);
 
 static struct attribute *xpon_recovery_attrs[] = {
 	&dev_attr_omci_msk.attr,
@@ -3740,6 +3863,7 @@ static struct attribute *xpon_recovery_attrs[] = {
 	&dev_attr_xgpon_fifo_err_latched.attr,
 	&dev_attr_tx_timeouts.attr,
 	&dev_attr_recovery_status.attr,
+	&dev_attr_xgpon_o5_window.attr,
 	NULL,
 };
 

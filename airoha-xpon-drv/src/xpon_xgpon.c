@@ -49,6 +49,17 @@ module_param(xgpon_sw_reply, bool, 0644);
 MODULE_PARM_DESC(xgpon_sw_reply,
 		 "Route O2/O3/O4/O5 upstream PLOAMu through the software FIFO instead of hardware burst replies (default true)");
 
+/*
+ * DBG_CAP_SETTING bit8 restricts O5.2 operation to idle transmissions.  It
+ * is suspected of suppressing the software PLOAMu burst that carries the O5
+ * ranging ACK; clear it (xgpon_o52_idle_only=0) to let the MAC emit the ACK
+ * burst in O5.  A line-mode re-apply (netlink set-mode) re-reads the param.
+ */
+static bool xgpon_o52_idle_only = true;
+module_param(xgpon_o52_idle_only, bool, 0644);
+MODULE_PARM_DESC(xgpon_o52_idle_only,
+		 "Program DBG_CAP_SETTING O5.2 idle-only bit at XG(S)-PON MAC init (default true)");
+
 static bool xpon_xg_is_bcast(const struct airoha_xpon_dev *p, u16 dst)
 {
 	return dst == XPON_XG_BROADCAST_ONU_ID ||
@@ -75,6 +86,25 @@ void xpon_xg_set_ploamu_reply_path_unlocked(struct airoha_xpon_dev *p)
 		 "XG(S)-PON O23_O4 PLOAMu reply path: %s (ctrl=0x%08x)\n",
 		 READ_ONCE(xgpon_sw_reply) ? "software FIFO" : "hardware burst",
 		 readl(p->xgpon + XPON_XG_O23_O4_PLOAMU_CTRL));
+}
+
+void xpon_xg_program_dbg_caps_unlocked(struct airoha_xpon_dev *p)
+{
+	u32 val;
+
+	/*
+	 * Enable hardware OMCI MIC generation/verification.  The O5.2 idle-only
+	 * bit is optional: it restricts O5.2 to idle transmissions and is
+	 * suspected of suppressing the software PLOAMu burst that carries the O5
+	 * ranging ACK, so xgpon_o52_idle_only=0 lets the MAC emit that burst.
+	 */
+	val = readl(p->xgpon + XPON_XG_DBG_CAP_SETTING);
+	val &= ~(XPON_XG_DBG_O52_IDLE_ONLY | XPON_XG_DBG_HW_US_OMCI_MIC |
+		 XPON_XG_DBG_HW_DS_OMCI_MIC);
+	if (READ_ONCE(xgpon_o52_idle_only))
+		val |= XPON_XG_DBG_O52_IDLE_ONLY;
+	val |= XPON_XG_DBG_HW_US_OMCI_MIC | XPON_XG_DBG_HW_DS_OMCI_MIC;
+	writel(val, p->xgpon + XPON_XG_DBG_CAP_SETTING);
 }
 
 static bool xpon_xg_has_serial(const struct airoha_xpon_dev *p)
@@ -1228,12 +1258,9 @@ void xpon_xg_mac_init_unlocked(struct airoha_xpon_dev *p, u32 mode)
 	 */
 	xpon_xg_set_ploamu_reply_path_unlocked(p);
 
-	/* Enable hardware OMCI MIC generation/verification and O5.2 idle-only. */
-	val = readl(p->xgpon + XPON_XG_DBG_CAP_SETTING);
-	val |= XPON_XG_DBG_O52_IDLE_ONLY |
-	       XPON_XG_DBG_HW_US_OMCI_MIC |
-	       XPON_XG_DBG_HW_DS_OMCI_MIC;
-	writel(val, p->xgpon + XPON_XG_DBG_CAP_SETTING);
+	/* Enable hardware OMCI MIC generation/verification; O5.2 idle-only
+	 * is optional so the software ranging-ACK burst can be tested. */
+	xpon_xg_program_dbg_caps_unlocked(p);
 
 	/* Disable uncontrolled auto TX late resync (software manages resync). */
 	val = readl(p->xgpon + XPON_XG_DBG_RESYNC);
@@ -1244,6 +1271,12 @@ void xpon_xg_mac_init_unlocked(struct airoha_xpon_dev *p, u32 mode)
 		writel(XPON_XG_STOCK_BWM_CHK_CTRL,
 		       p->xgpon + XPON_XG_DBG_BWM_CHK_CTRL);
 	p->xg_fifo_err_masked = false;
+
+	dev_info(p->dev,
+		 "XG(S)-PON DBG caps: cap=0x%08x o52_idle_only=%d sw_reply=%d\n",
+		 readl(p->xgpon + XPON_XG_DBG_CAP_SETTING),
+		 READ_ONCE(xgpon_o52_idle_only) ? 1 : 0,
+		 READ_ONCE(xgpon_sw_reply) ? 1 : 0);
 
 	xpon_xg_program_identity_unlocked(p);
 	xpon_xg_reset_data_keys_unlocked(p);

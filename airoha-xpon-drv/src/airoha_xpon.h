@@ -332,6 +332,7 @@ int xpon_xg_install_omci_msk_unlocked(struct airoha_xpon_dev *p,
 				      const u8 key[16]);
 void xpon_xg_mac_init_unlocked(struct airoha_xpon_dev *p, u32 mode);
 void xpon_xg_set_ploamu_reply_path_unlocked(struct airoha_xpon_dev *p);
+void xpon_xg_program_dbg_caps_unlocked(struct airoha_xpon_dev *p);
 void xpon_xg_frontend_tx_unlocked(struct airoha_xpon_dev *p, bool enable);
 void xpon_xg_handle_ploamd_unlocked(struct airoha_xpon_dev *p);
 int xpon_xg_tx_resync_run_unlocked(struct airoha_xpon_dev *p);
