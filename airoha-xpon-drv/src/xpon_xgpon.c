@@ -738,6 +738,33 @@ static int xpon_xg_accept_assign_onu_id(struct airoha_xpon_dev *p, const u8 *b)
 	return 0;
 }
 
+static void xpon_xg_dump_key_bank_unlocked(struct airoha_xpon_dev *p,
+					   const char *when)
+{
+	struct {
+		const char *name;
+		u32 off;
+	} banks[] = {
+		{ "REGMSK", XPON_XG_REGMSK_0 },
+		{ "MSK0", XPON_XG_MSK_0 },
+		{ "PIK0", XPON_XG_PIK0_0 },
+		{ "OIK0", XPON_XG_OIK0_0 },
+		{ "KEK0", XPON_XG_KEK0_0 },
+	};
+	unsigned int i, j;
+
+	dev_info(p->dev, "XG(S)-PON key bank snapshot @%s\n", when);
+	for (i = 0; i < ARRAY_SIZE(banks); i++) {
+		u32 v[4];
+
+		for (j = 0; j < 4; j++)
+			v[j] = readl(p->xgpon + banks[i].off + j * 4);
+		dev_info(p->dev,
+			 "  %s: %08x %08x %08x %08x\n",
+			 banks[i].name, v[0], v[1], v[2], v[3]);
+	}
+}
+
 static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 {
 	u16 dst = get_unaligned_be16(b);
@@ -1087,33 +1114,6 @@ out:
 			"XG(S)-PON Key_Control failed: seq=%u ctrl=%u idx=%u len=%u ret=%d\n",
 			b[3], ctrl, key_idx, key_len, ret);
 	return ret;
-}
-
-static void xpon_xg_dump_key_bank_unlocked(struct airoha_xpon_dev *p,
-					   const char *when)
-{
-	struct {
-		const char *name;
-		u32 off;
-	} banks[] = {
-		{ "REGMSK", XPON_XG_REGMSK_0 },
-		{ "MSK0", XPON_XG_MSK_0 },
-		{ "PIK0", XPON_XG_PIK0_0 },
-		{ "OIK0", XPON_XG_OIK0_0 },
-		{ "KEK0", XPON_XG_KEK0_0 },
-	};
-	unsigned int i, j;
-
-	dev_info(p->dev, "XG(S)-PON key bank snapshot @%s\n", when);
-	for (i = 0; i < ARRAY_SIZE(banks); i++) {
-		u32 v[4];
-
-		for (j = 0; j < 4; j++)
-			v[j] = readl(p->xgpon + banks[i].off + j * 4);
-		dev_info(p->dev,
-			 "  %s: %08x %08x %08x %08x\n",
-			 banks[i].name, v[0], v[1], v[2], v[3]);
-	}
 }
 
 static void xpon_xg_deactivate_unlocked(struct airoha_xpon_dev *p, u32 reason,
