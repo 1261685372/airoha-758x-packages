@@ -39,15 +39,15 @@ MODULE_PARM_DESC(xgpon_stock_bwmap,
 
 /*
  * O23_O4_PLOAMU_CTRL bit0 selects the upstream PLOAMu reply path.  Clear
- * (hardware burst) lets the MAC emit cycle-accurate O2/O3 SN and O4 Ranging
- * bursts but leaves the O5 ranging ACK as pure software PLOAMu that the MAC
- * never dequeues without a burst grant.  Set (software reply) routes SN,
- * Ranging, and ACK through the PLOAMU FIFO so the MAC pops every reply.
+ * (hardware burst, default) lets the MAC emit cycle-accurate O2/O3 SN and O4
+ * Ranging bursts; the O5 ranging ACK is then pure software PLOAMu.  Set
+ * (software reply) routes SN, Ranging, and ACK through the PLOAMU FIFO so the
+ * MAC pops every reply.  A/B is available at runtime via the sysfs param.
  */
-static bool xgpon_sw_reply = true;
+static bool xgpon_sw_reply = false;
 module_param(xgpon_sw_reply, bool, 0644);
 MODULE_PARM_DESC(xgpon_sw_reply,
-		 "Route O2/O3/O4/O5 upstream PLOAMu through the software FIFO instead of hardware burst replies (default true)");
+		 "Route O2/O3/O4/O5 upstream PLOAMu through the software FIFO instead of hardware burst replies (default false)");
 
 /*
  * DBG_CAP_SETTING bit8 restricts O5.2 operation to idle transmissions.  It
