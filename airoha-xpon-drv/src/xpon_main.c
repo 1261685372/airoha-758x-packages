@@ -726,7 +726,7 @@ int xpon_auth_set(struct airoha_xpon_dev *p,
 			       upd->reg_id_len);
 		p->auth.reg_id_len = (u8)upd->reg_id_len;
 		if (xpon_mode_is_xg(p->mode))
-			xpon_xg_program_identity_unlocked(p);
+			xpon_xg_program_identity_rederive_unlocked(p);
 	}
 	if (upd->have_serial) {
 		u8 sn[AIROHA_NL_SERIAL_NUMBER_LEN] = { 0 };
@@ -740,7 +740,7 @@ int xpon_auth_set(struct airoha_xpon_dev *p,
 			memcpy(p->auth.serial, sn, sizeof(p->auth.serial));
 
 		if (xpon_mode_is_xg(p->mode)) {
-			xpon_xg_program_identity_unlocked(p);
+			xpon_xg_program_identity_rederive_unlocked(p);
 		} else if (xpon_has_serial(p)) {
 			xpon_program_sn_unlocked(p);
 		} else if (p->mode == AIROHA_PON_GPON) {
@@ -782,7 +782,7 @@ int xpon_auth_set(struct airoha_xpon_dev *p,
 			memcpy(p->auth.reg_id_bytes, p->auth.password, n);
 			p->auth.reg_id_len = (u8)n;
 			if (xpon_mode_is_xg(p->mode))
-				xpon_xg_program_identity_unlocked(p);
+				xpon_xg_program_identity_rederive_unlocked(p);
 		}
 	}
 

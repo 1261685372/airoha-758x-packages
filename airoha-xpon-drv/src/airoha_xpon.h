@@ -323,6 +323,7 @@ int xpon_gem_tbl_init_unlocked(struct airoha_xpon_dev *p);
 /* xpon_xgpon.c -- clean-room XG-PON / XGS-PON activation, PLOAM & crypto. */
 void xpon_xg_set_onu_state_unlocked(struct airoha_xpon_dev *p, u32 hw_state);
 void xpon_xg_program_identity_unlocked(struct airoha_xpon_dev *p);
+void xpon_xg_program_identity_rederive_unlocked(struct airoha_xpon_dev *p);
 void xpon_xg_reset_data_keys_unlocked(struct airoha_xpon_dev *p);
 int xpon_xg_program_activation_keys_unlocked(struct airoha_xpon_dev *p);
 int xpon_xg_install_omci_msk_unlocked(struct airoha_xpon_dev *p,

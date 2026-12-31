@@ -213,13 +213,46 @@ int xpon_xg_program_activation_keys_unlocked(struct airoha_xpon_dev *p)
 	p->xg_pon_tag1 = readl(p->xgpon + XPON_XG_PON_TAG_1);
 	p->xg_keys_ready = true;
 	dev_info(p->dev,
-		 "XG(S)-PON activation keys derived (PON-Tag=%08x%08x); group1 armed for O2/3\n",
-		 p->xg_pon_tag1, p->xg_pon_tag0);
+		 "XG(S)-PON activation keys derived (PON-Tag=%08x%08x reg_id_len=%u reg_id0=%08x); group1 armed for O2/3\n",
+		 p->xg_pon_tag1, p->xg_pon_tag0, p->auth.reg_id_len,
+		 get_unaligned_be32(p->auth.reg_id_bytes));
 	return 0;
 
 fail:
 	dev_err(p->dev, "XG(S)-PON hardware KEY_GEN timed out (%d)\n", ret);
 	return ret;
+}
+
+void xpon_xg_program_identity_rederive_unlocked(struct airoha_xpon_dev *p)
+{
+	u32 old[9], cur[9];
+	unsigned int i;
+	bool changed = false;
+	int ret;
+
+	for (i = 0; i < 9; i++)
+		old[i] = readl(p->xgpon + XPON_XG_RGS_ID3_0 + i * 4);
+
+	xpon_xg_program_identity_unlocked(p);
+
+	for (i = 0; i < 9; i++)
+		cur[i] = readl(p->xgpon + XPON_XG_RGS_ID3_0 + i * 4);
+	for (i = 0; i < 9; i++)
+		changed |= old[i] != cur[i];
+	if (!changed || !p->xg_keys_ready)
+		return;
+
+	/*
+	 * RGS_ID feeds the hardware REGMSK derivation of the group-0 (O4/O5)
+	 * keys.  Credentials arriving after the first derivation would leave
+	 * the OLT verifying our Ranging-ACK MIC against a stale key, so
+	 * re-derive both key groups now; the hardware re-selects group 0 at
+	 * the next O4 entry.
+	 */
+	ret = xpon_xg_program_activation_keys_unlocked(p);
+	dev_info(p->dev,
+		 "XG(S)-PON RGS_ID changed after key derivation; activation keys re-derived (%d)\n",
+		 ret);
 }
 
 int xpon_xg_install_omci_msk_unlocked(struct airoha_xpon_dev *p,
