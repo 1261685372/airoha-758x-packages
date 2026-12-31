@@ -107,6 +107,116 @@ pub struct KernelTcontEntry {
     pub valid: bool,
 }
 
+/// A kernel T-CONT channel assignment planned for one unicast data path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChannelPlan {
+    path: ResolvedDataPath,
+    channel: u32,
+    /// True when the path's matched kernel channel was already claimed by an
+    /// earlier path (same alloc_id) and the path moved to a free channel.
+    moved: bool,
+}
+
+/// Lowest free channel slot: >= 1, not claimed by an earlier path in this
+/// reconcile pass, and not an already-valid kernel slot.
+fn free_kernel_channel(kernel_tconts: &[KernelTcontEntry], claimed: &BTreeSet<u32>) -> Option<u32> {
+    for ch in 1..=31u32 {
+        if claimed.contains(&ch) {
+            continue;
+        }
+        if kernel_tconts.iter().any(|t| t.channel == ch && t.valid) {
+            continue;
+        }
+        return Some(ch);
+    }
+    None
+}
+
+/// Plan kernel T-CONT channel assignments for the resolved data paths.
+///
+/// Match rule: the PLOAM-assigned channel whose alloc_id equals the path's
+/// T-CONT allocation.  Nokia-style provisioning maps several GEM port
+/// network CTPs onto ONE T-CONT, so multiple paths can match the same
+/// kernel channel; without intervention every SET_TCONT would overwrite the
+/// previous one and only the last GEM port would survive in the hardware
+/// table.  Each extra path sharing a claimed channel moves to the lowest
+/// free invalid channel, where SET_TCONT writes an independent T-CONT + GEM
+/// table slot.  Paths already in sync are skipped but still claim their
+/// channel.  `any_deferred` is true when a path had no channel yet (XG(S)-PON
+/// waiting for Assign_Alloc-ID) or its alloc_id is still zero.
+fn plan_kernel_channels(
+    paths: &[ResolvedDataPath],
+    kernel_tconts: &[KernelTcontEntry],
+    is_xg: bool,
+) -> (Vec<ChannelPlan>, bool) {
+    let mut plans = Vec::new();
+    let mut claimed = BTreeSet::new();
+    let mut any_deferred = false;
+    let mut next_gpon_ch = 1u32;
+    for path in paths {
+        if path.multicast {
+            continue;
+        }
+        if path.alloc_id == 0 {
+            any_deferred = true;
+            continue;
+        }
+        // Match PLOAM-assigned T-CONT channel (1..31) by alloc_id; on XG(S)-PON
+        // defer cleanly until Assign_Alloc-ID populates the kernel slot.  A
+        // slot already carrying this exact GEM port wins over any other slot
+        // with the same alloc_id, so repeated reconcile passes stay idempotent
+        // when several channels share one allocation.
+        let matched = kernel_tconts
+            .iter()
+            .find(|t| {
+                t.valid
+                    && t.channel >= 1
+                    && t.alloc_id == path.alloc_id
+                    && t.gem_or_llid == path.gem_id
+                    && t.outer_vid == path.outer_vid
+            })
+            .or_else(|| {
+                kernel_tconts
+                    .iter()
+                    .find(|t| t.valid && t.channel >= 1 && t.alloc_id == path.alloc_id)
+            });
+        let mut moved = false;
+        let target_ch = if let Some(entry) = matched {
+            if claimed.contains(&entry.channel) {
+                match free_kernel_channel(kernel_tconts, &claimed) {
+                    Some(ch) => {
+                        moved = true;
+                        ch
+                    }
+                    None => {
+                        any_deferred = true;
+                        continue;
+                    }
+                }
+            } else if entry.gem_or_llid == path.gem_id && entry.outer_vid == path.outer_vid {
+                claimed.insert(entry.channel);
+                continue; // already in sync
+            } else {
+                entry.channel
+            }
+        } else if is_xg {
+            any_deferred = true;
+            continue;
+        } else {
+            let ch = next_gpon_ch;
+            next_gpon_ch = (next_gpon_ch + 1).min(31);
+            ch
+        };
+        claimed.insert(target_ch);
+        plans.push(ChannelPlan {
+            path: path.clone(),
+            channel: target_ch,
+            moved,
+        });
+    }
+    (plans, any_deferred)
+}
+
 pub fn xpon_get_bosa(client: &mut NetlinkClient, family: u16) -> Result<BosaOpticalSample, Error> {
     let replies = client.request(family, uapi::XPON_CMD_GET_BOSA, uapi::AIROHA_NL_VERSION, 0, &[])?;
     let reply = replies
@@ -937,6 +1047,18 @@ impl MibDb {
                 if vids.is_empty() {
                     if let Some(mv) = mapper_to_vids.get(&svc_ptr) {
                         vids.extend(mv.iter().copied());
+                    }
+                }
+                if vids.is_empty() {
+                    // Nokia-style provisioning: ME 47 (MAC bridge port cfg)
+                    // references the service profile directly (tp_type 0x0b)
+                    // instead of a mapper / GEM IW TP chain, so no ME 130 or
+                    // ME 47 tp_type 3/5 pointer reaches this loop.  In that
+                    // layout ME 266 attr 3 (service profile ptr) equals the
+                    // ME 84 (VLAN tagging filter) instance that carries the
+                    // service VLANs, so fall back to that direct lookup.
+                    if let Some(pv) = port_vids.get(&svc_ptr) {
+                        vids.extend(pv.iter().copied());
                     }
                 }
                 if !vids.is_empty() {
@@ -2531,37 +2653,19 @@ impl DaemonRuntime {
                 return;
             }
         };
-        let mut any_deferred = false;
         let is_xg = matches!(self.mode, 2 | 3);
-        let mut next_gpon_ch = 1u32;
-        for path in &paths {
-            if path.multicast {
-                continue;
+        let (plans, mut any_deferred) = plan_kernel_channels(&paths, &kernel_tconts, is_xg);
+        for plan in &plans {
+            let path = &plan.path;
+            if plan.moved {
+                self.log(&format!(
+                    "GEM {} alloc {} shares T-CONT channel with an earlier GEM port; \
+                     using free ch {}",
+                    path.gem_id, path.alloc_id, plan.channel
+                ));
             }
-            if path.alloc_id == 0 {
-                any_deferred = true;
-                continue;
-            }
-            // Match PLOAM-assigned T-CONT channel (1..31) by alloc_id; on XG(S)-PON
-            // defer cleanly until Assign_Alloc-ID populates the kernel slot.
-            let matched = kernel_tconts
-                .iter()
-                .find(|t| t.valid && t.channel >= 1 && t.alloc_id == path.alloc_id);
-            let target_ch = if let Some(entry) = matched {
-                if entry.gem_or_llid == path.gem_id && entry.outer_vid == path.outer_vid {
-                    continue; // already in sync
-                }
-                entry.channel
-            } else if is_xg {
-                any_deferred = true;
-                continue;
-            } else {
-                let ch = next_gpon_ch;
-                next_gpon_ch = (next_gpon_ch + 1).min(31);
-                ch
-            };
             let attrs = [
-                Attr::u32(uapi::XPON_A_TCONT, target_ch),
+                Attr::u32(uapi::XPON_A_TCONT, plan.channel),
                 Attr::u32(uapi::XPON_A_ALLOC_ID, u32::from(path.alloc_id)),
                 Attr::u32(uapi::XPON_A_GEM_OR_LLID, u32::from(path.gem_id)),
                 Attr::u32(uapi::XPON_A_OUTER_VID, u32::from(path.outer_vid)),
@@ -2576,8 +2680,8 @@ impl DaemonRuntime {
             ) {
                 any_deferred = true;
                 self.log(&format!(
-                    "SET_TCONT ch={target_ch} alloc={} gem={} vid={} deferred: {err}",
-                    path.alloc_id, path.gem_id, path.outer_vid
+                    "SET_TCONT ch={} alloc={} gem={} vid={} deferred: {err}",
+                    plan.channel, path.alloc_id, path.gem_id, path.outer_vid
                 ));
             }
         }
@@ -3323,5 +3427,117 @@ mod tests {
         let dump = mib.format_redacted_dump();
         assert!(!dump.contains("736563726574")); // "secret" in hex must be redacted
         assert!(dump.contains("<redacted"));
+    }
+
+    #[test]
+    fn resolve_provisioning_nokia_service_profile_vlan_fallback() {
+        // Nokia OLT: ME 47 references the service profile directly
+        // (tp_type 0x0b) instead of a mapper / GEM IW TP chain, so the VLAN
+        // association must fall back to ME 266 attr 3 (service profile ptr)
+        // matching the ME 84 tagging-filter instance number.
+        let mut mib = MibDb::new(test_identity(), &crate::vendor::NOKIA_PROFILE, None);
+        // T-CONT 0 with alloc-id 1064 (0x0428).
+        let mut tcont = ManagedEntity::new(CLASS_T_CONT, 0);
+        tcont.set_attr(1, 0x0428u16.to_be_bytes().to_vec());
+        mib.entities.insert((CLASS_T_CONT, 0), tcont);
+        // GEM port network CTP 0xa: port 1126, T-CONT ptr 0, bidirectional.
+        let mut ctp = ManagedEntity::new(CLASS_GEM_PORT_NETWORK_CTP, 0xa);
+        ctp.set_attr(1, 1126u16.to_be_bytes().to_vec());
+        ctp.set_attr(2, vec![0, 0]);
+        ctp.set_attr(3, vec![3]);
+        mib.entities.insert((CLASS_GEM_PORT_NETWORK_CTP, 0xa), ctp);
+        // GEM IW TP 0x20 -> CTP 0xa, service profile ptr 0xc.
+        let mut iw = ManagedEntity::new(CLASS_GEM_IW_TP, 0x20);
+        iw.set_attr(1, 0x000au16.to_be_bytes().to_vec());
+        iw.set_attr(3, 0x000cu16.to_be_bytes().to_vec());
+        mib.entities.insert((CLASS_GEM_IW_TP, 0x20), iw);
+        // VLAN tagging filter ME 84 instance 0xc holding VID 400 (TCI 0x0190).
+        let mut tf = ManagedEntity::new(CLASS_VLAN_TAGGING_FILTER, 0xc);
+        tf.set_attr(1, vec![0x01, 0x90]);
+        tf.set_attr(3, vec![1]);
+        mib.entities.insert((CLASS_VLAN_TAGGING_FILTER, 0xc), tf);
+        // MAC bridge port cfg ME 47 pointing at the service profile (tp_type 0x0b).
+        let mut bp = ManagedEntity::new(CLASS_MAC_BRIDGE_PORT_CFG, 0x30);
+        bp.set_attr(3, vec![0x0b]);
+        bp.set_attr(4, 0x000cu16.to_be_bytes().to_vec());
+        mib.entities.insert((CLASS_MAC_BRIDGE_PORT_CFG, 0x30), bp);
+
+        let (paths, vlans) = mib.resolve_provisioning();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].alloc_id, 0x0428);
+        assert_eq!(paths[0].gem_id, 1126);
+        assert_eq!(paths[0].outer_vid, 400);
+        assert!(vlans.unicast.contains(&400));
+    }
+
+    #[test]
+    fn plan_kernel_channels_shared_tcont_moves_to_free_channels() {
+        // All four GEM ports resolve onto the single T-CONT alloc 1064
+        // (Nokia maps several GEM ports onto one T-CONT); PLOAM bound only
+        // ch1 = alloc 1064 and ch2 = alloc 1065 with empty GEM/VID slots.
+        let paths: Vec<ResolvedDataPath> = [(1126u16, 400u16), (1128, 431), (1129, 401), (1130, 461)]
+            .iter()
+            .map(|(gem, vid)| ResolvedDataPath {
+                alloc_id: 1064,
+                gem_id: *gem,
+                outer_vid: *vid,
+                multicast: false,
+            })
+            .collect();
+        let kernel = vec![
+            KernelTcontEntry { channel: 1, alloc_id: 1064, gem_or_llid: 0, outer_vid: 0, valid: true },
+            KernelTcontEntry { channel: 2, alloc_id: 1065, gem_or_llid: 0, outer_vid: 0, valid: true },
+        ];
+        let (plans, deferred) = plan_kernel_channels(&paths, &kernel, true);
+        assert!(!deferred);
+        let got: Vec<(u32, u16, bool)> = plans
+            .iter()
+            .map(|p| (p.channel, p.path.gem_id, p.moved))
+            .collect();
+        // First path keeps the matched channel; the rest move to the lowest
+        // free invalid channels (ch2 stays untouched: valid kernel slot).
+        assert_eq!(
+            got,
+            vec![(1, 1126, false), (3, 1128, true), (4, 1129, true), (5, 1130, true)]
+        );
+
+        // A path already in sync claims its channel and produces no plan.
+        let synced = vec![KernelTcontEntry {
+            channel: 1,
+            alloc_id: 1064,
+            gem_or_llid: 1126,
+            outer_vid: 400,
+            valid: true,
+        }];
+        let (plans, deferred) = plan_kernel_channels(&paths[..1], &synced, true);
+        assert!(!deferred);
+        assert!(plans.is_empty());
+
+        // Second pass after the first reconcile programmed all four channels:
+        // the exact slots are recognized as in sync even though ch1 also
+        // matches the alloc_id of every path (idempotent reconcile).
+        let programmed = vec![
+            KernelTcontEntry { channel: 1, alloc_id: 1064, gem_or_llid: 1126, outer_vid: 400, valid: true },
+            KernelTcontEntry { channel: 2, alloc_id: 1065, gem_or_llid: 0, outer_vid: 0, valid: true },
+            KernelTcontEntry { channel: 3, alloc_id: 1064, gem_or_llid: 1128, outer_vid: 431, valid: true },
+            KernelTcontEntry { channel: 4, alloc_id: 1064, gem_or_llid: 1129, outer_vid: 401, valid: true },
+            KernelTcontEntry { channel: 5, alloc_id: 1064, gem_or_llid: 1130, outer_vid: 461, valid: true },
+        ];
+        let (plans, deferred) = plan_kernel_channels(&paths, &programmed, true);
+        assert!(!deferred);
+        assert!(plans.is_empty());
+
+        // XG(S)-PON with no matching kernel slot defers cleanly.
+        let (plans, deferred) = plan_kernel_channels(&paths[..1], &[], true);
+        assert!(deferred);
+        assert!(plans.is_empty());
+
+        // GPON without a match allocates sequentially from ch1.
+        let (plans, deferred) = plan_kernel_channels(&paths[..2], &[], false);
+        assert!(!deferred);
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].channel, 1);
+        assert_eq!(plans[1].channel, 2);
+        assert!(!plans[0].moved && !plans[1].moved);
     }
 }
