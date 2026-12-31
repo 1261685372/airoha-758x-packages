@@ -716,6 +716,25 @@ static int xpon_xg_accept_assign_onu_id(struct airoha_xpon_dev *p, const u8 *b)
 	dev_info(p->dev,
 		 "XG(S)-PON Assign_ONU-ID=%u committed with unicast OMCC GEM; entered O4\n",
 		 onu_id);
+
+	/*
+	 * O4/O5 PLOAM integrity must use the Registration-ID-derived group-0
+	 * keys.  The MAC is expected to select group 0 on its own when the
+	 * ranging request fires, but an on-machine loop showed the OLT never
+	 * accepting our Ranging-ACK MIC, so force the selector here as well
+	 * and log the observed CUR_KIDX transition: an unchanged value proves
+	 * the MAC never switched and the ACK MIC stayed on group 1.
+	 */
+	{
+		u32 kidx_before = readl(p->xgpon + XPON_XG_CUR_KIDX);
+		u32 sw = readl(p->xgpon + XPON_XG_SW_SET_KIDX);
+
+		sw &= ~(XPON_XG_SW_SET_PIK_IDX | XPON_XG_SW_SET_OIK_IDX);
+		writel(sw, p->xgpon + XPON_XG_SW_SET_KIDX);
+		dev_info(p->dev,
+			 "XG(S)-PON O4 key select forced to group0 (sw=0x%08x kidx=0x%08x -> 0x%08x)\n",
+			 sw, kidx_before, readl(p->xgpon + XPON_XG_CUR_KIDX));
+	}
 	return 0;
 }
 
@@ -776,8 +795,9 @@ static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 		ret = xpon_xg_send_ack(p, b[3], XPON_XG_ACK_OK);
 		xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_UP, 0, p->onu_id);
 		dev_info(p->dev,
-			 "XG(S)-PON Ranging_Time -> entered O5 (onu_id=%u eqd=0x%08x tx_sync=%d ack=%d)\n",
-			 p->onu_id, eqd, sync_ret, ret);
+			 "XG(S)-PON Ranging_Time -> entered O5 (onu_id=%u eqd=0x%08x tx_sync=%d ack=%d kidx=0x%08x)\n",
+			 p->onu_id, eqd, sync_ret, ret,
+			 readl(p->xgpon + XPON_XG_CUR_KIDX));
 		return ret;
 	}
 
