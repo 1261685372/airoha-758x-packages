@@ -267,13 +267,14 @@ int xpon_xg_write_tcont_unlocked(struct airoha_xpon_dev *p, u32 ch,
 	      ((ch & 0x1fU) << XPON_XG_TCONT_INDEX_SHIFT) |
 	      XPON_XG_TCONT_CMD;
 	writel(val, cfg);
-	ret = readl_poll_timeout(sts, val,
-				 (val & XPON_XG_TCONT_STS_DONE) &&
-				 (!!(val & XPON_XG_TCONT_STS_VLD) == !!valid) &&
-				 (!valid ||
-				  ((val & XPON_XG_TCONT_ID_MASK) ==
-				   (alloc_id & XPON_XG_TCONT_ID_MASK))),
-				 10, XPON_TABLE_CMD_TIMEOUT_US);
+	/* Same table port as the GEM write: pbs05 waits only for CMD_DONE. */
+	ret = readl_poll_timeout_atomic(sts, val,
+				 (val & XPON_XG_TCONT_STS_DONE),
+				 1, 3000);
+	if (ret)
+		dev_warn_ratelimited(p->dev,
+			"XG T-CONT table write timeout: ch=%u alloc=%u valid=%u cfg=0x%08x sts=0x%08x\n",
+			ch, alloc_id, valid, readl(cfg), readl(sts));
 	return ret;
 }
 
@@ -293,13 +294,15 @@ int xpon_xg_write_gem_unlocked(struct airoha_xpon_dev *p, u16 gem_id,
 	      XPON_XG_GEM_CMD;
 	writel(val, cfg);
 	/*
-	 * pbs05 polls the shared table port atomically (3000 us). A sleepable
-	 * poll lets the caller reschedule mid-command, and its jiffies-based
-	 * granularity can report a busy table as -ETIMEDOUT. Spin like pbs05.
+	 * pbs05 waits only for the table-port CMD_DONE (BIT31). We used to also
+	 * require STS BIT0 (GEM_STS_VLD) to mirror the request's valid bit, but
+	 * on AN7581 the hardware completes the write (sts=0x80000006, BIT31 set)
+	 * without ever raising BIT0 -- so the extra check made every successful
+	 * GEM install look like a -ETIMEDOUT and the ONU never left O3. Match
+	 * pbs05: CMD_DONE is the single completion criterion.
 	 */
 	ret = readl_poll_timeout_atomic(sts, val,
-				 (val & XPON_XG_GEM_STS_DONE) &&
-				 (!!(val & XPON_XG_GEM_STS_VLD) == !!valid),
+				 (val & XPON_XG_GEM_STS_DONE),
 				 1, 3000);
 	if (ret)
 		dev_warn_ratelimited(p->dev,
