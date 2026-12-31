@@ -3891,6 +3891,7 @@ static int xpon_probe(struct platform_device *pdev)
 	mutex_init(&p->reopen_lock);
 	INIT_DELAYED_WORK(&p->recover_work, xpon_recover_work);
 	INIT_DELAYED_WORK(&p->reopen_work, xpon_reopen_work);
+	INIT_DELAYED_WORK(&p->to1_work, xpon_xg_to1_work);
 	atomic_set(&p->reopen_holding, 0);
 	atomic_set(&p->tx_disable_state, 1); /* Laser-safe boot default */
 	atomic_set(&p->frontend_parked, 1);
@@ -4029,6 +4030,7 @@ static void xpon_remove(struct platform_device *pdev)
 
 	cancel_delayed_work_sync(&p->recover_work);
 	cancel_delayed_work_sync(&p->reopen_work);
+	cancel_delayed_work_sync(&p->to1_work);
 	led_trigger_unregister_simple(p->led_online);
 	led_trigger_unregister_simple(p->led_reg);
 	led_trigger_unregister_simple(p->led_los);

@@ -781,6 +781,44 @@ static int xpon_xg_apply_profile(struct airoha_xpon_dev *p, const u8 *b)
 	return 0;
 }
 
+/*
+ * G.987.3 TO1: the OLT never delivered Ranging_Time within 10 s of
+ * Assign_ONU-ID.  Drop the assigned identity (ONU-ID, default
+ * Alloc-ID T-CONT, OMCC GEM) and fall back to O2/O3 serial number
+ * search; the upstream profile stays valid.  Mirrors the to1_work
+ * expiry semantics of the sirhello fsm.c reference.  Cancelled (non
+ * synchronously: the handler takes p->lock) on O5 entry, deactivate,
+ * and MAC init.
+ */
+void xpon_xg_to1_work(struct work_struct *work)
+{
+	struct airoha_xpon_dev *p = container_of(to_delayed_work(work),
+						 struct airoha_xpon_dev,
+						 to1_work);
+
+	mutex_lock(&p->lock);
+	if (p->ploam_state != AIROHA_PLOAM_O4_RANGING) {
+		mutex_unlock(&p->lock);
+		return;
+	}
+
+	dev_info(p->dev,
+		 "XG(S)-PON TO1: O4 timeout (onu_id=%u eqd=0x%08x); dropping identity back to O2/O3\n",
+		 p->onu_id, p->xg_eqd);
+
+	writel(XPON_XG_BROADCAST_ONU_ID, p->xgpon + XPON_XG_ONU_ID);
+	WRITE_ONCE(p->tconts[0].valid, 0);
+	smp_wmb();
+	p->omci_gem = 0;
+	p->omci_gem_set = false;
+	p->onu_id = XPON_XG_BROADCAST_ONU_ID;
+	p->line_state = 0;
+	p->xg_eqd = 0;
+	p->xg_keys_ready = false;
+	xpon_xg_set_onu_state_unlocked(p, XPON_XG_ACT_ST_O2_3);
+	mutex_unlock(&p->lock);
+}
+
 static int xpon_xg_accept_assign_onu_id(struct airoha_xpon_dev *p, const u8 *b)
 {
 	u16 dst = get_unaligned_be16(b) & XPON_XG_ONU_ID_MASK;
@@ -842,6 +880,9 @@ static int xpon_xg_accept_assign_onu_id(struct airoha_xpon_dev *p, const u8 *b)
 	dev_info(p->dev,
 		 "XG(S)-PON Assign_ONU-ID=%u committed with unicast OMCC GEM; entered O4\n",
 		 onu_id);
+
+	/* Arm the G.987.3 TO1 timer: 10 s in O4 without Ranging_Time. */
+	mod_delayed_work(system_wq, &p->to1_work, 10 * HZ);
 
 	/*
 	 * O4/O5 PLOAM integrity must use the Registration-ID-derived group-0
@@ -941,6 +982,7 @@ static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 		p->xg_eqd = eqd;
 		writel(eqd, p->xgpon + XPON_XG_EQD);
 		xpon_xg_set_onu_state_unlocked(p, XPON_XG_ACT_ST_O5);
+		cancel_delayed_work(&p->to1_work);
 		p->line_state = 2;
 		p->xg_rt_retrans = 0;
 		if (p->netdev)
@@ -1285,6 +1327,7 @@ static void xpon_xg_deactivate_unlocked(struct airoha_xpon_dev *p, u32 reason,
 	if (p->netdev)
 		netif_carrier_off(p->netdev);
 
+	cancel_delayed_work(&p->to1_work);
 	writel(XPON_XG_BROADCAST_ONU_ID, p->xgpon + XPON_XG_ONU_ID);
 	xpon_xg_reset_data_keys_unlocked(p);
 	xpon_xg_clear_nondefault_tconts(p);
@@ -1374,6 +1417,7 @@ void xpon_xg_mac_init_unlocked(struct airoha_xpon_dev *p, u32 mode)
 	p->xg_pon_tag0 = 0;
 	p->xg_pon_tag1 = 0;
 
+	cancel_delayed_work(&p->to1_work);
 	xpon_xg_set_onu_state_unlocked(p, XPON_XG_ACT_ST_O2_3);
 
 	/* Drain any stale words left in PLOAMd FIFO and clear W1C error flags. */

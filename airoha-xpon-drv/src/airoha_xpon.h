@@ -112,6 +112,7 @@ struct airoha_xpon_dev {
 	struct led_trigger *led_los;
 	struct delayed_work recover_work;
 	struct delayed_work reopen_work;
+	struct delayed_work to1_work;	/* G.987.3 TO1: O4 -> O2/O3 timeout */
 	struct mutex reopen_lock;	/* never held while holding p->lock */
 	atomic_t reopen_holding;
 	atomic_t tx_disable_state;	/* 1 = laser TX disabled (safe default) */
@@ -336,6 +337,7 @@ void xpon_xg_program_dbg_caps_unlocked(struct airoha_xpon_dev *p);
 void xpon_xg_frontend_tx_unlocked(struct airoha_xpon_dev *p, bool enable);
 void xpon_xg_handle_ploamd_unlocked(struct airoha_xpon_dev *p);
 int xpon_xg_tx_resync_run_unlocked(struct airoha_xpon_dev *p);
+void xpon_xg_to1_work(struct work_struct *work);
 
 /* xpon_netlink.c */
 int xpon_netlink_register(void);
