@@ -441,16 +441,21 @@ impl Identity {
             } else {
                 unquoted.split('#').next().unwrap_or(unquoted).trim()
             };
-            identity.apply_kv_inner(key, value, is_factory)?;
+            identity.apply_kv_inner(key, value, is_factory, true)?;
         }
+        // Batch consumers (identity files, CLI pairs) apply keys in file or
+        // CLI order; validate the dual-factor pair once after everything
+        // landed so 'auth_mode=loidpassword' may precede loid/password.
+        identity.check_dual_auth_fields()?;
         Ok(identity)
     }
 
     pub fn apply_kv(&mut self, key: &str, value: &str) -> Result<(), Error> {
-        self.apply_kv_inner(key, value, false)
+        self.apply_kv_inner(key, value, false, false)
     }
 
-    fn apply_kv_inner(&mut self, key: &str, value: &str, is_factory: bool) -> Result<(), Error> {
+    fn apply_kv_inner(&mut self, key: &str, value: &str, is_factory: bool,
+                      defer_dual_check: bool) -> Result<(), Error> {
         let normalized = normalize_key(key);
         if should_skip_key(&normalized, is_factory) {
             return Ok(());
@@ -530,14 +535,18 @@ impl Identity {
                     return Err(Error::InvalidInput("LOID exceeds 64 bytes".into()));
                 }
                 self.loid = Some(value.to_string());
-                self.check_dual_auth_fields()?;
+                if !defer_dual_check {
+                    self.check_dual_auth_fields()?;
+                }
             }
             "password" | "loidpassword" | "logicalpassword" | "logicalpasswd" => {
                 if value.len() > 64 {
                     return Err(Error::InvalidInput("password exceeds 64 bytes".into()));
                 }
                 self.password = Some(value.to_string());
-                self.check_dual_auth_fields()?;
+                if !defer_dual_check {
+                    self.check_dual_auth_fields()?;
+                }
             }
             "regid" | "registrationid" | "registerid" => {
                 if value.is_empty() {
@@ -606,7 +615,9 @@ impl Identity {
                     }
                 };
                 self.auth_mode = Some(mode.to_string());
-                self.check_dual_auth_fields()?;
+                if !defer_dual_check {
+                    self.check_dual_auth_fields()?;
+                }
             }
             "carrier" => {
                 if value.is_empty() {
@@ -2136,14 +2147,15 @@ impl Identity {
     }
 
     /// Apply explicit CLI key/value pairs last, giving them highest precedence.
+    /// The dual-factor check is deferred until every pair has been applied.
     pub fn apply_pairs(&mut self, pairs: &[(String, String)]) -> Result<(), Error> {
         for (key, value) in pairs {
-            self.apply_kv(key, value)?;
+            self.apply_kv_inner(key, value, false, true)?;
             if !value.trim().is_empty() {
                 self.override_active = true;
             }
         }
-        Ok(())
+        self.check_dual_auth_fields()
     }
 }
 
@@ -2239,6 +2251,38 @@ mod tests {
         assert_eq!(id.effective_auth_mode(), "password");
         assert!(!id.loid_auth_enabled());
         assert!(id.password_auth_enabled());
+    }
+
+    #[test]
+    fn auth_mode_loidpassword_batch_order_independent() {
+        // Batch consumers (identity override files, CLI pairs) apply keys in
+        // file/CLI order; the dual-factor check runs once after everything
+        // landed, so auth_mode may precede loid/password (the runtime
+        // identity file written by airoha-omcid.init does exactly that).
+        let id = Identity::from_text(concat!(
+            "auth_mode=loidpassword\n",
+            "loid=user@isp\n",
+            "loid_password=SECRET123\n",
+        ))
+        .unwrap();
+        assert_eq!(id.effective_auth_mode(), "loidpassword");
+        assert_eq!(id.loid.as_deref(), Some("user@isp"));
+        assert_eq!(id.password.as_deref(), Some("SECRET123"));
+
+        let mut id2 = Identity::default();
+        id2.apply_pairs(&[
+            ("auth_mode".to_string(), "loidpassword".to_string()),
+            ("loid".to_string(), "user@isp".to_string()),
+            ("loid_password".to_string(), "SECRET123".to_string()),
+        ])
+        .unwrap();
+        assert_eq!(id2.effective_auth_mode(), "loidpassword");
+        assert_eq!(id2.password.as_deref(), Some("SECRET123"));
+
+        // A genuinely incomplete batch still fails once, at the end.
+        let err = Identity::from_text("auth_mode=loidpassword\nloid=user@isp\n")
+            .unwrap_err();
+        assert!(err.to_string().contains("loidpassword"));
     }
 
     #[test]
