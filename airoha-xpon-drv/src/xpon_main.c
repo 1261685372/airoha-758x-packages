@@ -288,6 +288,27 @@ static void xpon_frontend_unprepare(struct airoha_xpon_dev *p)
 		f->ops->unprepare(f);
 }
 
+/*
+ * XG(S)-PON upstream burst-gate control. The frontend opens its gate
+ * during prepare for its own TX-path bring-up; XG(S)-PON parks it again
+ * at MAC init and reopens it only once the OLT profile and activation
+ * keys are live, mirroring the disarm/try-arm-upstream behaviour.
+ */
+void xpon_xg_frontend_tx_unlocked(struct airoha_xpon_dev *p, bool enable)
+{
+	struct airoha_pon_frontend *f = p->frontend;
+	int ret;
+
+	if (!f || !f->ops->set_tx_enable)
+		return;
+
+	ret = f->ops->set_tx_enable(f, enable);
+	if (ret)
+		dev_warn_ratelimited(p->dev,
+			"failed to %s upstream burst gate: %d\n",
+			enable ? "enable" : "disable", ret);
+}
+
 int xpon_bosa_telemetry_01uw(struct airoha_xpon_dev *p,
 			     struct airoha_bosa_telemetry *out,
 			     u32 *tx_power_01uw, u32 *rx_power_01uw)

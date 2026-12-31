@@ -599,6 +599,14 @@ static int xpon_xg_apply_profile(struct airoha_xpon_dev *p, const u8 *b)
 
 	(void)xpon_xg_ensure_tx_sync_unlocked(p);
 
+	if (!p->xg_tx_armed) {
+		p->xg_tx_armed = true;
+		xpon_xg_frontend_tx_unlocked(p, true);
+		dev_info(p->dev,
+			 "upstream TX enabled: profile %u live, group-1 keys armed, burst gate open\n",
+			 idx);
+	}
+
 	xpon_xg_clear_err_regs(p);
 
 	vld = readl(p->xgpon + XPON_XG_US_PROF_VLD);
@@ -951,6 +959,10 @@ static void xpon_xg_deactivate_unlocked(struct airoha_xpon_dev *p, u32 reason,
 	WRITE_ONCE(p->tconts[0].valid, 0);
 	smp_wmb();
 
+	/* Withdraw the upstream burst gate until the next profile lands. */
+	p->xg_tx_armed = false;
+	xpon_xg_frontend_tx_unlocked(p, false);
+
 	p->onu_id = XPON_XG_BROADCAST_ONU_ID;
 	p->omci_gem = 0;
 	p->omci_gem_set = false;
@@ -1024,6 +1036,7 @@ void xpon_xg_mac_init_unlocked(struct airoha_xpon_dev *p, u32 mode)
 	p->xg_eqd = 0;
 	p->xg_profile_ready = false;
 	p->xg_keys_ready = false;
+	p->xg_tx_armed = false;
 	p->xg_pon_tag0 = 0;
 	p->xg_pon_tag1 = 0;
 
@@ -1038,6 +1051,13 @@ void xpon_xg_mac_init_unlocked(struct airoha_xpon_dev *p, u32 mode)
 			(void)readl(p->xgpon + XPON_XG_PLOAMD_RDATA);
 	}
 	xpon_xg_clear_err_regs(p);
+
+	/*
+	 * The frontend's prepare left its TX-path gate open; park it until
+	 * the OLT profile and activation keys are live (armed from
+	 * xpon_xg_apply_profile_unlocked).
+	 */
+	xpon_xg_frontend_tx_unlocked(p, false);
 
 	dev_info(p->dev,
 		 "XG(S)-PON MAC initialized (mode=%u rsp=0x%x cap=0x%x state=O2/3)\n",
