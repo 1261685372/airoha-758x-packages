@@ -233,7 +233,12 @@ fn xpon_auth_attrs(identity: &Identity) -> Result<Vec<Attr>, Error> {
         attrs.push(Attr::bytes(uapi::XPON_A_SERIAL_NUMBER, &serial));
     }
     if let Some(reg_id) = identity.reg_id {
-        attrs.push(Attr::u32(uapi::XPON_A_REG_ID, reg_id));
+        // The netlink ABI carries reg_id as u32.  The XG(S)-PON registration
+        // credential travels separately as the 36-byte REG_ID_BYTES attribute,
+        // so a numeric reg_id beyond u32::MAX is retained for display only.
+        if let Ok(reg_id32) = u32::try_from(reg_id) {
+            attrs.push(Attr::u32(uapi::XPON_A_REG_ID, reg_id32));
+        }
     }
     if let Some(vendor_name) = &identity.vendor_name {
         attrs.push(Attr::string(uapi::XPON_A_VENDOR, vendor_name));
@@ -3038,6 +3043,41 @@ mod tests {
         assert!(!attrs
             .iter()
             .any(|a| a.kind == uapi::XPON_A_REG_ID_BYTES));
+    }
+
+    #[test]
+    fn reg_id_beyond_u32_is_retained_but_not_pushed() {
+        let id = Identity::from_text(concat!(
+            "vendor_id=AXON\n",
+            "fsan=AXON10502603\n",
+            "loid_password=5917802079\n",
+            "auth_mode=loidpassword\n",
+            "reg_id=5917802079\n",
+        ))
+        .unwrap();
+        assert_eq!(id.reg_id, Some(5_917_802_079));
+
+        // The netlink reg_id attribute is u32-wide; an oversized numeric
+        // reg_id is skipped while the 36-byte registration credential is
+        // still pushed from the password.
+        let attrs = xpon_auth_attrs(&id).unwrap();
+        assert!(!attrs.iter().any(|a| a.kind == uapi::XPON_A_REG_ID));
+        assert!(attrs
+            .iter()
+            .any(|a| a.kind == uapi::XPON_A_REG_ID_BYTES));
+
+        // A reg_id that fits u32 is still pushed as the netlink attribute.
+        let mut small = id;
+        small.apply_kv("reg_id", "4294967295").unwrap();
+        let attrs = xpon_auth_attrs(&small).unwrap();
+        assert_eq!(
+            attrs
+                .iter()
+                .find(|a| a.kind == uapi::XPON_A_REG_ID)
+                .unwrap()
+                .data,
+            u32::MAX.to_le_bytes()
+        );
     }
 
     #[test]

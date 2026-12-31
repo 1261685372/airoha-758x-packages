@@ -52,7 +52,9 @@ pub struct Identity {
     pub manufacturer: Option<String>,
     pub loid: Option<String>,
     pub password: Option<String>,
-    pub reg_id: Option<u32>,
+    /// Numeric registration ID.  Parsed as u64 so 10-digit LOID-shaped
+    /// values (e.g. 5917802079) survive; the netlink attribute is u32-wide.
+    pub reg_id: Option<u64>,
     pub equipment_id: Option<String>,
     /// Generic version fallback used when hardware/software version is unset.
     pub version: Option<String>,
@@ -552,7 +554,7 @@ impl Identity {
                 if value.is_empty() {
                     return Ok(());
                 }
-                self.reg_id = Some(parse_u32(value)?);
+                self.reg_id = Some(parse_u64(value)?);
             }
             "equipmentid" | "equipid" | "boardid" | "productname" => {
                 if value.is_empty() {
@@ -1110,6 +1112,21 @@ fn parse_u32(value: &str) -> Result<u32, Error> {
         trimmed
             .parse::<u32>()
             .map_err(|_| Error::InvalidInput(format!("invalid u32 {value:?}")))
+    }
+}
+
+fn parse_u64(value: &str) -> Result<u64, Error> {
+    let trimmed = value.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16)
+            .map_err(|_| Error::InvalidInput(format!("invalid u64 {value:?}")))
+    } else {
+        trimmed
+            .parse::<u64>()
+            .map_err(|_| Error::InvalidInput(format!("invalid u64 {value:?}")))
     }
 }
 
