@@ -181,6 +181,8 @@ struct airoha_xpon_dev {
 	u64 xg_reg_sent_cnt;
 	u64 xg_key_ctrl_cnt;
 	u64 xg_key_rpt_cnt;
+	u32 xg_rt_retrans;	/* O5 Ranging_Time retransmits this epoch */
+	u8 xg_rt_ctrl;		/* last Ranging_Time control byte */
 	/* XG(S)-PON O5 RX MBI overrun storm & wedge monitor */
 	u64 xg_mbi_overruns;
 	u64 xg_mbi_window_base;

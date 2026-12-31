@@ -752,6 +752,26 @@ static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 		return -ERANGE;
 	eqd = xgspon ? (delay * 4U) : delay;
 
+	/*
+	 * A Ranging_Time repeating the previous EqD/direction means the OLT
+	 * never accepted the last ranging ACK and is re-ranging; log the
+	 * retransmission and the MAC TX counters so a silent MAC dequeue is
+	 * distinguishable from a rejected ACK MIC.
+	 */
+	if (p->ploam_state == AIROHA_PLOAM_O5_OPERATION &&
+	    eqd == p->xg_eqd && b[4] == p->xg_rt_ctrl) {
+		p->xg_rt_retrans++;
+		dev_info(p->dev,
+			 "XG(S)-PON Ranging_Time retransmit #%u (dst=%u eqd=0x%08x ctrl=0x%02x tx_ploamu=%u ack_ploamu=%u burst=%u tx_err=0x%08x resync=0x%08x)\n",
+			 p->xg_rt_retrans, dst, eqd, b[4],
+			 readl(p->xgpon + XPON_XG_TX_PLOAMU_CNT),
+			 readl(p->xgpon + XPON_XG_TX_ACK_PLOAMU_CNT),
+			 readl(p->xgpon + XPON_XG_TX_BURST_CNT),
+			 readl(p->xgpon + XPON_XG_TX_ERR_STS),
+			 readl(p->xgpon + XPON_XG_DBG_RESYNC));
+	}
+	p->xg_rt_ctrl = b[4];
+
 	if (p->ploam_state == AIROHA_PLOAM_O4_RANGING) {
 		u32 sync = 0;
 		int sync_ret;
@@ -762,6 +782,7 @@ static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 		writel(eqd, p->xgpon + XPON_XG_EQD);
 		xpon_xg_set_onu_state_unlocked(p, XPON_XG_ACT_ST_O5);
 		p->line_state = 2;
+		p->xg_rt_retrans = 0;
 		if (p->netdev)
 			netif_carrier_on(p->netdev);
 		/*
@@ -792,7 +813,34 @@ static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 					      sync,
 					      sync & XPON_XG_DBG_TX_SYNC_RDY,
 					      10, 3000);
+		xpon_xg_dump_key_bank_unlocked(p, "O5 entry");
 		ret = xpon_xg_send_ack(p, b[3], XPON_XG_ACK_OK);
+		/*
+		 * Prove the MAC actually dequeued the ACK: TX_PLOAMU /
+		 * TX_ACK_PLOAMU must advance and the PLOAMU FIFO must refill
+		 * (i.e. the MAC popped the queued words).
+		 */
+		{
+			u32 pre_tx = readl(p->xgpon + XPON_XG_TX_PLOAMU_CNT);
+			u32 pre_ack = readl(p->xgpon + XPON_XG_TX_ACK_PLOAMU_CNT);
+			u32 pre_burst = readl(p->xgpon + XPON_XG_TX_BURST_CNT);
+			u32 int0 = readl(p->xgpon + XPON_XG_INT_STATUS);
+			u32 fifo_st = 0;
+			int drain_ret;
+
+			drain_ret = readl_poll_timeout(p->xgpon + XPON_XG_PLOAMU_FIFO,
+						       fifo_st,
+						       (fifo_st & XPON_PLOAMU_FIFO_AVAIL_MASK) >= XPON_XG_PLOAMU_WORDS,
+						       100, 50000);
+			dev_info(p->dev,
+				 "XG(S)-PON ranging ACK queued (ret=%d seq=%u): fifo_refill=%d avail=%u tx_ploamu %u->%u ack_ploamu %u->%u burst %u->%u int %08x->%08x\n",
+				 ret, b[3], drain_ret,
+				 fifo_st & XPON_PLOAMU_FIFO_AVAIL_MASK,
+				 pre_tx, readl(p->xgpon + XPON_XG_TX_PLOAMU_CNT),
+				 pre_ack, readl(p->xgpon + XPON_XG_TX_ACK_PLOAMU_CNT),
+				 pre_burst, readl(p->xgpon + XPON_XG_TX_BURST_CNT),
+				 int0, readl(p->xgpon + XPON_XG_INT_STATUS));
+		}
 		xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_UP, 0, p->onu_id);
 		dev_info(p->dev,
 			 "XG(S)-PON Ranging_Time -> entered O5 (onu_id=%u eqd=0x%08x tx_sync=%d ack=%d kidx=0x%08x)\n",
@@ -817,8 +865,16 @@ static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 	}
 	writel(p->xg_eqd, p->xgpon + XPON_XG_EQD);
 
-	if (dst == p->onu_id && eqd)
-		return xpon_xg_send_ack(p, b[3], XPON_XG_ACK_OK);
+	if (dst == p->onu_id && eqd) {
+		ret = xpon_xg_send_ack(p, b[3], XPON_XG_ACK_OK);
+		dev_info(p->dev,
+			 "XG(S)-PON O5 Ranging_Time ACK queued (retrans=%u ret=%d seq=%u eqd=0x%08x ctrl=0x%02x)\n",
+			 p->xg_rt_retrans, ret, b[3], eqd, b[4]);
+		return ret;
+	}
+	dev_info(p->dev,
+		 "XG(S)-PON O5 Ranging_Time accepted without ACK (retrans=%u dst=%u eqd=0x%08x ctrl=0x%02x)\n",
+		 p->xg_rt_retrans, dst, eqd, b[4]);
 	return 0;
 }
 
@@ -1033,6 +1089,33 @@ out:
 	return ret;
 }
 
+static void xpon_xg_dump_key_bank_unlocked(struct airoha_xpon_dev *p,
+					   const char *when)
+{
+	struct {
+		const char *name;
+		u32 off;
+	} banks[] = {
+		{ "REGMSK", XPON_XG_REGMSK_0 },
+		{ "MSK0", XPON_XG_MSK_0 },
+		{ "PIK0", XPON_XG_PIK0_0 },
+		{ "OIK0", XPON_XG_OIK0_0 },
+		{ "KEK0", XPON_XG_KEK0_0 },
+	};
+	unsigned int i, j;
+
+	dev_info(p->dev, "XG(S)-PON key bank snapshot @%s\n", when);
+	for (i = 0; i < ARRAY_SIZE(banks); i++) {
+		u32 v[4];
+
+		for (j = 0; j < 4; j++)
+			v[j] = readl(p->xgpon + banks[i].off + j * 4);
+		dev_info(p->dev,
+			 "  %s: %08x %08x %08x %08x\n",
+			 banks[i].name, v[0], v[1], v[2], v[3]);
+	}
+}
+
 static void xpon_xg_deactivate_unlocked(struct airoha_xpon_dev *p, u32 reason,
 					bool emergency_o7)
 {
@@ -1225,6 +1308,19 @@ void xpon_xg_handle_ploamd_unlocked(struct airoha_xpon_dev *p)
 			if (dst == p->onu_id ||
 			    dst == XPON_XG_BROADCAST_ONU_ID ||
 			    dst == XPON_XG_ALL_ONU_ID) {
+				/*
+				 * G.987.3 DeactivateONU: b[4] is the PLI code,
+				 * bytes 5..8 the reason payload.  Dump the MAC
+				 * TX counters before the reset path clears them.
+				 */
+				dev_info(p->dev,
+					 "XG(S)-PON DeactivateONU payload: seq=%u pli=0x%02x reason=%02x%02x%02x%02x mic=%02x burst=%u ack_ploamu=%u ploamu_tx=%u rx_ploamd=%u\n",
+					 b[3], b[4], b[5], b[6], b[7], b[8],
+					 b[XPON_XG_PLOAMD_BYTES - 1],
+					 readl(p->xgpon + XPON_XG_TX_BURST_CNT),
+					 readl(p->xgpon + XPON_XG_TX_ACK_PLOAMU_CNT),
+					 readl(p->xgpon + XPON_XG_TX_PLOAMU_CNT),
+					 readl(p->xgpon + XPON_XG_RX_PLOAMD_CNT));
 				xpon_xg_deactivate_unlocked(
 					p, XPON_PLOAM_MSG_DEACTIVATE_ONU, false);
 				ret = 0;
