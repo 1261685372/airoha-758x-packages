@@ -292,10 +292,19 @@ int xpon_xg_write_gem_unlocked(struct airoha_xpon_dev *p, u16 gem_id,
 	      (unicast ? XPON_XG_GEM_TYPE : 0) |
 	      XPON_XG_GEM_CMD;
 	writel(val, cfg);
-	ret = readl_poll_timeout(sts, val,
+	/*
+	 * pbs05 polls the shared table port atomically (3000 us). A sleepable
+	 * poll lets the caller reschedule mid-command, and its jiffies-based
+	 * granularity can report a busy table as -ETIMEDOUT. Spin like pbs05.
+	 */
+	ret = readl_poll_timeout_atomic(sts, val,
 				 (val & XPON_XG_GEM_STS_DONE) &&
 				 (!!(val & XPON_XG_GEM_STS_VLD) == !!valid),
-				 10, XPON_TABLE_CMD_TIMEOUT_US);
+				 1, 3000);
+	if (ret)
+		dev_warn_ratelimited(p->dev,
+			"XG GEM table write timeout: gem=%u valid=%u cfg=0x%08x sts=0x%08x\n",
+			gem_id, valid, readl(cfg), readl(sts));
 	return ret;
 }
 
