@@ -3035,9 +3035,7 @@ static int xpon_xg_mbi_soft_reset_unlocked(struct airoha_xpon_dev *p,
 		      (p->mode == AIROHA_PON_XGSPON ? XPON_XG_RSP_TIME_XGSPON :
 						      XPON_XG_RSP_TIME_XGPON);
 		writel(val, p->xgpon + XPON_XG_RSP_TIME);
-		writel(readl(p->xgpon + XPON_XG_O23_O4_PLOAMU_CTRL) &
-		       ~XPON_XG_O23_O4_SW_REPLY,
-		       p->xgpon + XPON_XG_O23_O4_PLOAMU_CTRL);
+		xpon_xg_set_ploamu_reply_path_unlocked(p);
 		writel(readl(p->xgpon + XPON_XG_DBG_CAP_SETTING) |
 		       XPON_XG_DBG_O52_IDLE_ONLY |
 		       XPON_XG_DBG_HW_US_OMCI_MIC |

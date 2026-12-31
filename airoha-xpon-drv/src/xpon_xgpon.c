@@ -37,10 +37,44 @@ module_param(xgpon_stock_bwmap, bool, 0644);
 MODULE_PARM_DESC(xgpon_stock_bwmap,
 		 "Program stock XG(S)-PON DBG_BWM_CHK_CTRL baseline 0x00820000 (default true)");
 
+/*
+ * O23_O4_PLOAMU_CTRL bit0 selects the upstream PLOAMu reply path.  Clear
+ * (hardware burst) lets the MAC emit cycle-accurate O2/O3 SN and O4 Ranging
+ * bursts but leaves the O5 ranging ACK as pure software PLOAMu that the MAC
+ * never dequeues without a burst grant.  Set (software reply) routes SN,
+ * Ranging, and ACK through the PLOAMU FIFO so the MAC pops every reply.
+ */
+static bool xgpon_sw_reply = true;
+module_param(xgpon_sw_reply, bool, 0644);
+MODULE_PARM_DESC(xgpon_sw_reply,
+		 "Route O2/O3/O4/O5 upstream PLOAMu through the software FIFO instead of hardware burst replies (default true)");
+
 static bool xpon_xg_is_bcast(const struct airoha_xpon_dev *p, u16 dst)
 {
 	return dst == XPON_XG_BROADCAST_ONU_ID ||
 	       (p->mode == AIROHA_PON_XGSPON && dst == XPON_XG_ALL_ONU_ID);
+}
+
+void xpon_xg_set_ploamu_reply_path_unlocked(struct airoha_xpon_dev *p)
+{
+	u32 val;
+
+	/*
+	 * Software-reply mode (default) keeps the O23_O4_PLOAMU_CTRL bit0 set
+	 * so SN/Ranging/ACK all flow through the PLOAMU FIFO and the MAC pops
+	 * each reply.  Hardware-burst mode clears it for cycle-accurate O2/O3
+	 * SN and O4 Ranging bursts but strands the O5 software ACK.
+	 */
+	val = readl(p->xgpon + XPON_XG_O23_O4_PLOAMU_CTRL);
+	if (READ_ONCE(xgpon_sw_reply))
+		val |= XPON_XG_O23_O4_SW_REPLY;
+	else
+		val &= ~XPON_XG_O23_O4_SW_REPLY;
+	writel(val, p->xgpon + XPON_XG_O23_O4_PLOAMU_CTRL);
+	dev_info(p->dev,
+		 "XG(S)-PON O23_O4 PLOAMu reply path: %s (ctrl=0x%08x)\n",
+		 READ_ONCE(xgpon_sw_reply) ? "software FIFO" : "hardware burst",
+		 readl(p->xgpon + XPON_XG_O23_O4_PLOAMU_CTRL));
 }
 
 static bool xpon_xg_has_serial(const struct airoha_xpon_dev *p)
@@ -1186,10 +1220,13 @@ void xpon_xg_mac_init_unlocked(struct airoha_xpon_dev *p, u32 mode)
 					   XPON_XG_RSP_TIME_XGPON);
 	writel(val, p->xgpon + XPON_XG_RSP_TIME);
 
-	/* Let hardware emit cycle-accurate O2/3 SN and O4 Ranging bursts. */
-	val = readl(p->xgpon + XPON_XG_O23_O4_PLOAMU_CTRL);
-	writel(val & ~XPON_XG_O23_O4_SW_REPLY,
-	       p->xgpon + XPON_XG_O23_O4_PLOAMU_CTRL);
+	/*
+	 * Software-reply mode (default) keeps the O23_O4_PLOAMU_CTRL bit0 set
+	 * so SN/Ranging/ACK all flow through the PLOAMU FIFO and the MAC pops
+	 * each reply.  Hardware-burst mode clears it for cycle-accurate O2/O3
+	 * SN and O4 Ranging bursts but strands the O5 software ACK.
+	 */
+	xpon_xg_set_ploamu_reply_path_unlocked(p);
 
 	/* Enable hardware OMCI MIC generation/verification and O5.2 idle-only. */
 	val = readl(p->xgpon + XPON_XG_DBG_CAP_SETTING);
