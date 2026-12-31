@@ -963,6 +963,10 @@ out:
 static void xpon_xg_deactivate_unlocked(struct airoha_xpon_dev *p, u32 reason,
 					bool emergency_o7)
 {
+	dev_info(p->dev,
+		 "XG(S)-PON deactivated by OLT (reason=0x%02x onu_id=%u line_state=%d -> %s)\n",
+		 reason, p->onu_id, p->line_state,
+		 emergency_o7 ? "O7" : "O2/3");
 	if (p->line_state == 2)
 		xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_DOWN, reason, 0);
 	if (p->netdev)
