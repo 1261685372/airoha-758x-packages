@@ -1154,8 +1154,14 @@ void xpon_xg_handle_ploamd_unlocked(struct airoha_xpon_dev *p)
 			     p->ploam_state != AIROHA_PLOAM_O5_OPERATION) ||
 			    dst != p->onu_id)
 				ret = -EINVAL;
-			else
+			else {
 				ret = xpon_xg_send_registration(p, b[3]);
+				if (!ret)
+					dev_info(p->dev,
+						 "XG(S)-PON Request_Registration seq=%u accepted; replying Registration (reg_id_len=%u line_state=%d)\n",
+						 b[3], p->auth.reg_id_len,
+						 p->line_state);
+			}
 			if (ret == -EACCES)
 				ret = 0;
 			break;
