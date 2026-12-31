@@ -1616,15 +1616,14 @@ impl MibDb {
         // request; latch afterwards so the uploaded snapshot carries the new
         // sync value.
         self.bump_mib_data_sync();
-        let (result, count) = match self.latch_mib_upload() {
-            Ok(count) => (RESULT_SUCCESS, count),
-            Err(_) => (RESULT_PROCESSING_ERROR, 0),
+        let count = match self.latch_mib_upload() {
+            Ok(count) => count,
+            Err(_) => 0,
         };
         Some(OmciMessage::mib_upload_response(
             request.me_class,
             request.me_instance,
             request.transaction_id,
-            result,
             count,
         ))
     }
@@ -2720,8 +2719,9 @@ mod tests {
 
         let upload = OmciMessage::mib_upload(ONU_DATA_CLASS, 0, 0x12);
         let response = mib.handle_request(&upload).unwrap();
-        assert_eq!(response.result(), Some(RESULT_SUCCESS));
-        let count = u16::from_be_bytes([response.content[1], response.content[2]]);
+        // G.988: baseline MIB Upload response has no result octet; the count
+        // occupies content[0..2].
+        let count = u16::from_be_bytes([response.content[0], response.content[1]]);
         assert!(count > 0);
         let mut found_get = false;
         let mut found_me171 = false;

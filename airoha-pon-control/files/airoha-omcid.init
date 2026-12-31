@@ -36,7 +36,6 @@ start_service() {
 	config_get x_alloc_timeout main alloc_id_timeout "0"
 	config_get x_alcl_hgu main alcl_hgu ""
 	config_get x_log_verbose main log_verbose ""
-	config_get x_mib_limit main mib_upload_limit "0"
 
 	case "$x_mode" in
 	1|2|3) ;;
@@ -61,6 +60,7 @@ start_service() {
 	config_get keepalive main keepalive_ms "1000"
 	config_get retries main keepalive_retries "3"
 	config_get mac main omcc_mac ""
+	config_get x_mib_limit main mib_upload_limit "0"
 	alcl_hgu="$x_alcl_hgu"
 	[ -n "$alcl_hgu" ] || config_get alcl_hgu main alcl_hgu "0"
 	log_verbose="$x_log_verbose"
