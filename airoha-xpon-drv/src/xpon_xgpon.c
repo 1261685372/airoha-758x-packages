@@ -74,6 +74,20 @@ module_param(xgpon_o5_resync, bool, 0644);
 MODULE_PARM_DESC(xgpon_o5_resync,
 		 "Run a software TX resync between TX_SYNC_READY poll and the O5 ranging ACK (default true)");
 
+/*
+ * The vendor reference (airoha_xpon.c xgs_set_state) programs
+ * MBI_MPI_STOP on every activation-state change: O2_3/O4 hold
+ * MBI_RX_STOP|MBI_TX_STOP so bursts are hardware-gated, and the O5
+ * entry clears the register completely so the MBI pipeline runs free
+ * before the ranging ACK is queued.  O1/O7 assert the full stop mask.
+ * Set this (xgpon_mbi_state_stops=1) to replicate that state machine;
+ * by default the stops stay cleared from MAC init, as before.
+ */
+static bool xgpon_mbi_state_stops = false;
+module_param(xgpon_mbi_state_stops, bool, 0644);
+MODULE_PARM_DESC(xgpon_mbi_state_stops,
+		 "Program MBI_MPI_STOP per activation state (vendor O2-O4 stops / O5 release) at XG(S)-PON state changes (default false)");
+
 static bool xpon_xg_is_bcast(const struct airoha_xpon_dev *p, u16 dst)
 {
 	return dst == XPON_XG_BROADCAST_ONU_ID ||
@@ -131,6 +145,36 @@ static bool xpon_xg_has_serial(const struct airoha_xpon_dev *p)
 void xpon_xg_set_onu_state_unlocked(struct airoha_xpon_dev *p, u32 hw_state)
 {
 	u32 val;
+
+	/*
+	 * Vendor stop state machine (xgpon_mbi_state_stops): O2_3/O4 hold
+	 * MBI+MPI RX/TX stops, O5 releases the register completely, O1/O7
+	 * assert the full mask.  Written before ACTIVATION_ST exactly like
+	 * the reference xgs_set_state, which writes MBI_MPI_STOP, then
+	 * ACTIVATION_ST, then PLOAMU_CTRL under the MAC lock.  The write is
+	 * plain (no stop-done polling): the reference does the same on
+	 * every state change and only polls DONE during MAC init.
+	 */
+	if (READ_ONCE(xgpon_mbi_state_stops)) {
+		switch (hw_state) {
+		case XPON_XG_ACT_ST_O2_3:
+		case XPON_XG_ACT_ST_O4:
+			val = XPON_MBI_RX_STOP | XPON_MBI_TX_STOP;
+			break;
+		case XPON_XG_ACT_ST_O5:
+			val = 0;
+			break;
+		default:
+			val = XPON_XG_MBI_MPI_STOP_ALL;
+			break;
+		}
+		writel(val, p->xgpon + XPON_XG_MBI_MPI_STOP_V2);
+		dev_info(p->dev,
+			 "XG(S)-PON state st%u: MBI_MPI_STOP=0x%08x%s\n",
+			 hw_state & XPON_XG_ACTIVATION_ST_MASK,
+			 readl(p->xgpon + XPON_XG_MBI_MPI_STOP_V2),
+			 val ? " (held)" : " (released)");
+	}
 
 	val = readl(p->xgpon + XPON_XG_ACTIVATION_ST);
 	val = (val & ~XPON_XG_ACTIVATION_ST_MASK) |
