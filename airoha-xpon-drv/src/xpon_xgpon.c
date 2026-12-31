@@ -1000,7 +1000,13 @@ void xpon_xg_handle_ploamd_unlocked(struct airoha_xpon_dev *p)
 			ret = xpon_xg_accept_alloc_id(p, b);
 			break;
 		case XPON_PLOAM_MSG_REQ_REGISTRATION:
-			if (p->ploam_state != AIROHA_PLOAM_O5_OPERATION ||
+			/*
+			 * Registration-ID (LOID+Password) OLTs may request
+			 * registration right after Assign_ONU-ID, i.e. already
+			 * in O4 before Ranging_Time arrives.
+			 */
+			if ((p->ploam_state != AIROHA_PLOAM_O4_RANGING &&
+			     p->ploam_state != AIROHA_PLOAM_O5_OPERATION) ||
 			    dst != p->onu_id)
 				ret = -EINVAL;
 			else

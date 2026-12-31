@@ -189,9 +189,48 @@ impl Identity {
             .is_some_and(|m| m.eq_ignore_ascii_case("password"))
         {
             "password"
+        } else if self
+            .auth_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("loidpassword"))
+        {
+            "loidpassword"
         } else {
             "loid"
         }
+    }
+
+    /// True when the LOID is presented to the OLT (CTC LOID Auth ME 0xfffa
+    /// and ONU-G attribute 10): 'loid' and 'loidpassword' modes.
+    pub fn loid_auth_enabled(&self) -> bool {
+        self.effective_auth_mode() != "password"
+    }
+
+    /// True when the password string is additionally used as the PLOAM-level
+    /// credential (GPON PLOAM Password / XG(S)-PON Registration-ID):
+    /// 'password' and 'loidpassword' modes.
+    pub fn password_auth_enabled(&self) -> bool {
+        matches!(self.effective_auth_mode(), "password" | "loidpassword")
+    }
+
+    /// Dual-factor 'loidpassword' mode requires both credentials.
+    fn check_dual_auth_fields(&self) -> Result<(), Error> {
+        if self.effective_auth_mode() == "loidpassword" {
+            let has_loid = self
+                .loid
+                .as_deref()
+                .is_some_and(|s| !s.is_empty());
+            let has_password = self
+                .password
+                .as_deref()
+                .is_some_and(|s| !s.is_empty());
+            if !has_loid || !has_password {
+                return Err(Error::InvalidInput(
+                    "auth_mode=loidpassword requires both loid and password".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn effective_onu_type(&self) -> u8 {
@@ -491,12 +530,14 @@ impl Identity {
                     return Err(Error::InvalidInput("LOID exceeds 64 bytes".into()));
                 }
                 self.loid = Some(value.to_string());
+                self.check_dual_auth_fields()?;
             }
             "password" | "loidpassword" | "logicalpassword" | "logicalpasswd" => {
                 if value.len() > 64 {
                     return Err(Error::InvalidInput("password exceeds 64 bytes".into()));
                 }
                 self.password = Some(value.to_string());
+                self.check_dual_auth_fields()?;
             }
             "regid" | "registrationid" | "registerid" => {
                 if value.is_empty() {
@@ -552,12 +593,20 @@ impl Identity {
                     return Ok(());
                 }
                 let lower = value.to_ascii_lowercase();
-                if lower != "loid" && lower != "password" {
-                    return Err(Error::InvalidInput(format!(
-                        "auth_mode must be 'loid' or 'password', got {value:?}"
-                    )));
-                }
-                self.auth_mode = Some(lower);
+                let mode = match lower.as_str() {
+                    "loid" => "loid",
+                    "password" => "password",
+                    "loidpassword" | "loid-and-password" | "loid_and_password" | "loid+password" => {
+                        "loidpassword"
+                    }
+                    _ => {
+                        return Err(Error::InvalidInput(format!(
+                            "auth_mode must be 'loid', 'password' or 'loidpassword', got {value:?}"
+                        )));
+                    }
+                };
+                self.auth_mode = Some(mode.to_string());
+                self.check_dual_auth_fields()?;
             }
             "carrier" => {
                 if value.is_empty() {
@@ -2149,6 +2198,47 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn auth_mode_loidpassword_dual_factor() {
+        for value in [
+            "loidpassword",
+            "LOID-And-Password",
+            "loid_and_password",
+            "loid+password",
+        ] {
+            let mut id = Identity::default();
+            id.apply_kv("loid", "user@isp").unwrap();
+            id.apply_kv("password", "secret").unwrap();
+            id.apply_kv("auth_mode", value).unwrap();
+            assert_eq!(id.effective_auth_mode(), "loidpassword");
+            assert!(id.loid_auth_enabled());
+            assert!(id.password_auth_enabled());
+        }
+
+        // Dual mode requires both credentials regardless of assignment order.
+        let mut id = Identity::default();
+        id.apply_kv("password", "secret").unwrap();
+        let err = id.apply_kv("auth_mode", "loidpassword").unwrap_err();
+        assert!(err.to_string().contains("loidpassword"));
+        id.apply_kv("loid", "user@isp").unwrap(); // completes the pair
+        assert_eq!(id.effective_auth_mode(), "loidpassword");
+
+        let mut id = Identity::default();
+        id.apply_kv("loid", "user@isp").unwrap();
+        id.apply_kv("auth_mode", "loidpassword").unwrap_err();
+        id.apply_kv("password", "secret").unwrap();
+
+        let mut id = Identity::default();
+        id.apply_kv("auth_mode", "nonsense").unwrap_err();
+
+        // 'password' mode stays PLOAM-level only.
+        let mut id = Identity::default();
+        id.apply_kv("auth_mode", "password").unwrap();
+        assert_eq!(id.effective_auth_mode(), "password");
+        assert!(!id.loid_auth_enabled());
+        assert!(id.password_auth_enabled());
     }
 
     #[test]

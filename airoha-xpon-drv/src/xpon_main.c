@@ -731,6 +731,40 @@ int xpon_auth_set(struct airoha_xpon_dev *p,
 		p->auth.reg_id = upd->reg_id;
 	if (upd->vendor)
 		strscpy(p->auth.vendor, upd->vendor, sizeof(p->auth.vendor));
+
+	/*
+	 * LOID+Password (dual-factor) authentication: when no explicit
+	 * credential bytes were supplied, derive them from the password
+	 * string -- the G.984.3 PLOAM Password field (first 10 bytes) for
+	 * GPON and the 36-byte Registration-ID (zero padded) for
+	 * XG(S)-PON.  An explicit non-empty PLOAM_PASSWORD / REG_ID_BYTES
+	 * attribute always wins over the derived value.
+	 */
+	if (p->auth.password[0]) {
+		size_t plen = strnlen(p->auth.password,
+				      sizeof(p->auth.password) - 1);
+
+		if (p->auth.ploam_password_len == 0) {
+			size_t n = min(plen,
+				       (size_t)AIROHA_NL_PLOAM_PASSWORD_LEN);
+
+			memset(p->auth.ploam_password, 0,
+			       sizeof(p->auth.ploam_password));
+			memcpy(p->auth.ploam_password, p->auth.password, n);
+			p->auth.ploam_password_len = (u8)n;
+		}
+		if (p->auth.reg_id_len == 0) {
+			size_t n = min(plen, (size_t)AIROHA_NL_REG_ID_LEN);
+
+			memset(p->auth.reg_id_bytes, 0,
+			       sizeof(p->auth.reg_id_bytes));
+			memcpy(p->auth.reg_id_bytes, p->auth.password, n);
+			p->auth.reg_id_len = (u8)n;
+			if (xpon_mode_is_xg(p->mode))
+				xpon_xg_program_identity_unlocked(p);
+		}
+	}
+
 	p->auth.valid = xpon_auth_has_data_locked(p);
 	mutex_unlock(&p->lock);
 	return 0;

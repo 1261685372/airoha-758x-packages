@@ -216,13 +216,12 @@ pub fn xpon_set_tx_disable(
     Ok(())
 }
 
-/// Push the effective identity through the xPON SET_AUTH ABI.  Only present
-/// fields are sent; at least one auth attribute must be available.
-pub fn xpon_set_auth(
-    client: &mut NetlinkClient,
-    family: u16,
-    identity: &Identity,
-) -> Result<(), Error> {
+/// Build the SET_AUTH attribute list from the effective identity.  Only
+/// present fields are sent; at least one auth attribute must be available.
+/// In 'password' / 'loidpassword' modes the password string is additionally
+/// pushed as the protocol-level credential: the GPON PLOAM Password (first
+/// 10 bytes) and the zero-padded 36-byte XG(S)-PON Registration-ID.
+fn xpon_auth_attrs(identity: &Identity) -> Result<Vec<Attr>, Error> {
     let mut attrs = Vec::new();
     if let Some(loid) = &identity.loid {
         attrs.push(Attr::string(uapi::XPON_A_LOID, loid));
@@ -244,9 +243,32 @@ pub fn xpon_set_auth(
             &String::from_utf8_lossy(&vendor_id),
         ));
     }
+    if identity.password_auth_enabled() {
+        if let Some(password) = identity.password.as_deref().filter(|p| !p.is_empty()) {
+            let ploam: Vec<u8> = password
+                .bytes()
+                .take(uapi::PLOAM_PASSWORD_LEN)
+                .collect();
+            attrs.push(Attr::bytes(uapi::XPON_A_PLOAM_PASSWORD, &ploam));
+            let mut reg_id = vec![0u8; uapi::REG_ID_LEN];
+            let n = password.len().min(reg_id.len());
+            reg_id[..n].copy_from_slice(&password.as_bytes()[..n]);
+            attrs.push(Attr::bytes(uapi::XPON_A_REG_ID_BYTES, &reg_id));
+        }
+    }
     if attrs.is_empty() {
         return Err(Error::InvalidInput("identity has no auth fields to send".into()));
     }
+    Ok(attrs)
+}
+
+/// Push the effective identity through the xPON SET_AUTH ABI.
+pub fn xpon_set_auth(
+    client: &mut NetlinkClient,
+    family: u16,
+    identity: &Identity,
+) -> Result<(), Error> {
+    let attrs = xpon_auth_attrs(identity)?;
     client.request(
         family,
         uapi::XPON_CMD_SET_AUTH,
@@ -356,7 +378,7 @@ impl MibDb {
     }
 
     fn ctc_loid_me_enabled(&self) -> bool {
-        self.identity.effective_auth_mode() == "loid"
+        self.identity.loid_auth_enabled()
             && self
                 .identity
                 .loid
@@ -534,10 +556,10 @@ impl MibDb {
         onu.set_attr(7, vec![0]); // administrative state: unlocked
         onu.set_attr(8, vec![0]); // operational state: enabled
         onu.set_attr(9, vec![0]); // ONU survival time
-        let loid = if self.identity.effective_auth_mode() == "password" {
-            String::new()
-        } else {
+        let loid = if self.identity.loid_auth_enabled() {
             self.identity.loid.clone().unwrap_or_default()
+        } else {
+            String::new()
         };
         onu.set_attr(10, fixed_ascii(&loid, 24));
         let password = self.identity.password.clone().unwrap_or_default();
@@ -614,7 +636,8 @@ impl MibDb {
             self.entities.insert((class_id, 0), cap);
         }
 
-        // CTC LOID Auth ME (0xfffa): ONLY present when auth_mode == loid && !loid.is_empty().
+        // CTC LOID Auth ME (0xfffa): ONLY present when auth_mode is loid or
+        // loidpassword && !loid.is_empty().
         if self.ctc_loid_me_enabled() {
             let mut loid_me = ManagedEntity::new(CLASS_CTC_LOID_AUTH, 0);
             let op_str = if operator_id.is_empty() { "CTC " } else { &operator_id };
@@ -2969,6 +2992,52 @@ mod tests {
         // Non-vendor unknown class (e.g. 299) still returns UNKNOWN_ME.
         let unknown = OmciMessage::get(299, 0, 0x58, mask_bit(1));
         assert_eq!(mib.handle_request(&unknown).unwrap().result(), Some(RESULT_UNKNOWN_ME));
+    }
+
+    #[test]
+    fn loidpassword_dual_auth_me_and_set_auth_attrs() {
+        let id = Identity::from_text(concat!(
+            "vendor_id=AXON\n",
+            "fsan=AXON10502603\n",
+            "loid=user@isp\n",
+            "loid_password=SECRET123\n",
+            "auth_mode=loid-and-password\n",
+        ))
+        .unwrap();
+        assert_eq!(id.effective_auth_mode(), "loidpassword");
+
+        // CTC LOID Auth ME 0xfffa is present and carries LOID + password.
+        let mib = MibDb::new(id.clone(), &crate::vendor::GEMTEK_PROFILE, None);
+        assert!(mib.entities.contains_key(&(CLASS_CTC_LOID_AUTH, 0)));
+        let onu = mib.entities.get(&(CLASS_ONU_G, 0)).unwrap();
+        assert_eq!(&onu.get_attr(10).unwrap()[..9], b"user@isp");
+        assert_eq!(onu.get_attr(11).unwrap(), &fixed_ascii("SECRET123", 12));
+
+        // SET_AUTH pushes the derived PLOAM-level credentials.
+        let attrs = xpon_auth_attrs(&id).unwrap();
+        let ploam = attrs
+            .iter()
+            .find(|a| a.kind == uapi::XPON_A_PLOAM_PASSWORD)
+            .unwrap();
+        assert_eq!(ploam.data, b"SECRET123");
+        let reg = attrs
+            .iter()
+            .find(|a| a.kind == uapi::XPON_A_REG_ID_BYTES)
+            .unwrap();
+        assert_eq!(reg.data.len(), uapi::REG_ID_LEN);
+        assert_eq!(&reg.data[..9], b"SECRET123");
+        assert!(reg.data[9..].iter().all(|b| *b == 0));
+
+        // Plain 'loid' mode keeps the OMCI-only credential set.
+        let mut loid_only = id;
+        loid_only.apply_kv("auth_mode", "loid").unwrap();
+        let attrs = xpon_auth_attrs(&loid_only).unwrap();
+        assert!(!attrs
+            .iter()
+            .any(|a| a.kind == uapi::XPON_A_PLOAM_PASSWORD));
+        assert!(!attrs
+            .iter()
+            .any(|a| a.kind == uapi::XPON_A_REG_ID_BYTES));
     }
 
     #[test]
