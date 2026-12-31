@@ -1720,45 +1720,16 @@ static void xpon_handle_epon(struct airoha_xpon_dev *p, u32 status, u32 status2,
 
 static void xpon_xg_tx_resync_unlocked(struct airoha_xpon_dev *p)
 {
-	void __iomem *stop_reg = p->xgpon + XPON_XG_MBI_MPI_STOP_V2;
 	unsigned long now = jiffies;
-	u32 prof_vld, val;
 
 	if (p->xg_last_tx_resync &&
 	    time_before(now, p->xg_last_tx_resync +
 			     XPON_XG_TX_RESYNC_COOLDOWN_JIFFIES))
 		return;
 
-	prof_vld = readl(p->xgpon + XPON_XG_US_PROF_VLD);
-	writel(prof_vld & ~XPON_XG_US_PROF_VLD_MASK,
-	       p->xgpon + XPON_XG_US_PROF_VLD);
-
-	val = readl(stop_reg);
-	writel(val | XPON_MBI_TX_STOP, stop_reg);
-	readl_poll_timeout(stop_reg, val, val & XPON_XG_MBI_TX_STOP_DONE,
-			   10, 2000);
-
-	val = readl(stop_reg);
-	writel(val | XPON_MPI_TX_STOP, stop_reg);
-	readl_poll_timeout(stop_reg, val, val & XPON_MPI_TX_STOP_DONE,
-			   10, 2000);
-
-	writel(p->xg_eqd, p->xgpon + XPON_XG_EQD);
-	val = readl(p->xgpon + XPON_XG_DBG_RESYNC);
-	writel(val | XPON_XG_DBG_RESYNC_EN | XPON_XG_DBG_RESYNC_START,
-	       p->xgpon + XPON_XG_DBG_RESYNC);
-	readl_poll_timeout(p->xgpon + XPON_XG_DBG_RESYNC, val,
-			   val & XPON_XG_DBG_TX_SYNC_RDY, 10, 2000);
-
-	val = readl(stop_reg);
-	writel(val & ~XPON_MPI_TX_STOP, stop_reg);
-	readl_poll_timeout(p->xgpon + XPON_XG_DBG_RESYNC, val,
-			   val & XPON_XG_DBG_TX_SYNC_RDY, 5, 200);
-
-	val = readl(stop_reg);
-	writel(val & ~XPON_MBI_TX_STOP, stop_reg);
-	writel(prof_vld, p->xgpon + XPON_XG_US_PROF_VLD);
-	wmb();
+	if (xpon_xg_tx_resync_run_unlocked(p))
+		dev_warn_ratelimited(p->dev,
+			"XG(S)-PON TX late-start resync did not restore TX_SYNC_READY\n");
 
 	p->xg_tx_resyncs++;
 	p->xg_last_tx_resync = now;

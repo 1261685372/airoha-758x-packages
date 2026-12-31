@@ -459,6 +459,78 @@ static void xpon_xg_clear_err_regs(struct airoha_xpon_dev *p)
 	       p->xgpon + XPON_XG_INT_STATUS);
 }
 
+/*
+ * Non-disruptive TX resync: quiesce MBI/MPI, reload EqD, and submit
+ * DBG_RESYNC so the MAC re-latches upstream burst timing (TX_SYNC_READY).
+ * Shared by the O5 late-start IRQ path and the O2/O3 profile publish gate.
+ */
+int xpon_xg_tx_resync_run_unlocked(struct airoha_xpon_dev *p)
+{
+	void __iomem *stop_reg = p->xgpon + XPON_XG_MBI_MPI_STOP_V2;
+	u32 prof_vld, val;
+
+	prof_vld = readl(p->xgpon + XPON_XG_US_PROF_VLD);
+	writel(prof_vld & ~XPON_XG_US_PROF_VLD_MASK,
+	       p->xgpon + XPON_XG_US_PROF_VLD);
+
+	val = readl(stop_reg);
+	writel(val | XPON_MBI_TX_STOP, stop_reg);
+	readl_poll_timeout(stop_reg, val, val & XPON_XG_MBI_TX_STOP_DONE,
+			   10, 2000);
+
+	val = readl(stop_reg);
+	writel(val | XPON_MPI_TX_STOP, stop_reg);
+	readl_poll_timeout(stop_reg, val, val & XPON_MPI_TX_STOP_DONE,
+			   10, 2000);
+
+	writel(p->xg_eqd, p->xgpon + XPON_XG_EQD);
+	val = readl(p->xgpon + XPON_XG_DBG_RESYNC);
+	writel(val | XPON_XG_DBG_RESYNC_EN | XPON_XG_DBG_RESYNC_START,
+	       p->xgpon + XPON_XG_DBG_RESYNC);
+	readl_poll_timeout(p->xgpon + XPON_XG_DBG_RESYNC, val,
+			   val & XPON_XG_DBG_TX_SYNC_RDY, 10, 2000);
+
+	val = readl(stop_reg);
+	writel(val & ~XPON_MPI_TX_STOP, stop_reg);
+	readl_poll_timeout(p->xgpon + XPON_XG_DBG_RESYNC, val,
+			   val & XPON_XG_DBG_TX_SYNC_RDY, 5, 200);
+
+	val = readl(stop_reg);
+	writel(val & ~XPON_MBI_TX_STOP, stop_reg);
+	writel(prof_vld, p->xgpon + XPON_XG_US_PROF_VLD);
+	wmb();
+
+	return readl(p->xgpon + XPON_XG_DBG_RESYNC) &
+	       XPON_XG_DBG_TX_SYNC_RDY ? 0 : -ETIMEDOUT;
+}
+
+/*
+ * Reference arm semantics: TX burst timing must be latched before
+ * US_PROF_VLD is published. With the frontend burst gate already open, a
+ * missing TX_SYNC_READY leaves the MAC holding O2/O3 Serial_Number bursts
+ * and the ONU never advances past O2/O3, so force a software resync.
+ */
+static int xpon_xg_ensure_tx_sync_unlocked(struct airoha_xpon_dev *p)
+{
+	u32 val;
+	int ret;
+
+	ret = readl_poll_timeout(p->xgpon + XPON_XG_DBG_RESYNC, val,
+				 val & XPON_XG_DBG_TX_SYNC_RDY, 10, 2000);
+	if (!ret)
+		return 0;
+
+	ret = xpon_xg_tx_resync_run_unlocked(p);
+	if (ret)
+		dev_warn(p->dev,
+			 "XG(S)-PON TX sync not ready before profile publish; SW resync failed (%d)\n",
+			 ret);
+	else
+		dev_info(p->dev,
+			 "XG(S)-PON TX sync re-established by SW resync before profile publish\n");
+	return ret;
+}
+
 static int xpon_xg_apply_profile(struct airoha_xpon_dev *p, const u8 *b)
 {
 	const struct airoha_pon_phy_ops *(*get_ops)(void);
@@ -524,6 +596,8 @@ static int xpon_xg_apply_profile(struct airoha_xpon_dev *p, const u8 *b)
 		if (ret)
 			return ret;
 	}
+
+	(void)xpon_xg_ensure_tx_sync_unlocked(p);
 
 	xpon_xg_clear_err_regs(p);
 
@@ -602,6 +676,9 @@ static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 	eqd = xgspon ? (delay * 4U) : delay;
 
 	if (p->ploam_state == AIROHA_PLOAM_O4_RANGING) {
+		u32 sync = 0;
+		int sync_ret;
+
 		if (dst != p->onu_id || !absolute)
 			return -EINVAL;
 		p->xg_eqd = eqd;
@@ -610,11 +687,21 @@ static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 		p->line_state = 2;
 		if (p->netdev)
 			netif_carrier_on(p->netdev);
+		/*
+		 * Wait at least two XG-PON frame boundaries and poll
+		 * TX_SYNC_READY so the MAC latches EqD and the O5 state
+		 * before the ranging ACK is queued.
+		 */
+		usleep_range(250, 400);
+		sync_ret = readl_poll_timeout(p->xgpon + XPON_XG_DBG_RESYNC,
+					      sync,
+					      sync & XPON_XG_DBG_TX_SYNC_RDY,
+					      10, 3000);
 		ret = xpon_xg_send_ack(p, b[3], XPON_XG_ACK_OK);
 		xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_UP, 0, p->onu_id);
 		dev_info(p->dev,
-			 "XG(S)-PON Ranging_Time -> entered O5 (onu_id=%u eqd=0x%08x ack=%d)\n",
-			 p->onu_id, eqd, ret);
+			 "XG(S)-PON Ranging_Time -> entered O5 (onu_id=%u eqd=0x%08x tx_sync=%d ack=%d)\n",
+			 p->onu_id, eqd, sync_ret, ret);
 		return ret;
 	}
 
@@ -987,8 +1074,15 @@ void xpon_xg_handle_ploamd_unlocked(struct airoha_xpon_dev *p)
 		case XPON_PLOAM_MSG_OVERHEAD_PROFILE:
 			if (dst != p->onu_id && !xpon_xg_is_bcast(p, dst))
 				ret = -EADDRNOTAVAIL;
-			else
+			else {
 				ret = xpon_xg_apply_profile(p, b);
+				/* O5 unicast re-profile expects an ACK. */
+				if (!ret &&
+				    p->ploam_state == AIROHA_PLOAM_O5_OPERATION &&
+				    dst == p->onu_id)
+					ret = xpon_xg_send_ack(p, b[3],
+							       XPON_XG_ACK_OK);
+			}
 			break;
 		case XPON_PLOAM_MSG_ASSIGN_ONU_ID:
 			ret = xpon_xg_accept_assign_onu_id(p, b);

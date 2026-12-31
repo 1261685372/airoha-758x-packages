@@ -327,6 +327,7 @@ int xpon_xg_install_omci_msk_unlocked(struct airoha_xpon_dev *p,
 				      const u8 key[16]);
 void xpon_xg_mac_init_unlocked(struct airoha_xpon_dev *p, u32 mode);
 void xpon_xg_handle_ploamd_unlocked(struct airoha_xpon_dev *p);
+int xpon_xg_tx_resync_run_unlocked(struct airoha_xpon_dev *p);
 
 /* xpon_netlink.c */
 int xpon_netlink_register(void);
