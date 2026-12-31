@@ -975,7 +975,7 @@ static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 
 	if (p->ploam_state == AIROHA_PLOAM_O4_RANGING) {
 		u32 sync = 0;
-		int sync_ret, resync_ret;
+		int sync_ret, resync_ret = 0;
 
 		if (dst != p->onu_id || !absolute)
 			return -EINVAL;
