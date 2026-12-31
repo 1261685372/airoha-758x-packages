@@ -27,9 +27,13 @@
 #define XPON_XG_KEY_STATE_ACTIVE	2U
 
 #define XPON_XG_PLOAMD_MAX_DRAIN	20U
+/* G.987.3 11.3.4.4 Acknowledgement (ACK) PLOAMd message codes. */
 #define XPON_XG_ACK_OK			0x00U
-#define XPON_XG_ACK_PROCESS_ERR		0x01U
-#define XPON_XG_ACK_UNKNOWN_MSG		0x04U
+#define XPON_XG_ACK_NO_MSG		0x01U
+#define XPON_XG_ACK_BUSY		0x02U
+#define XPON_XG_ACK_UNKNOWN_MSG		0x03U
+#define XPON_XG_ACK_PARAM_ERR		0x04U
+#define XPON_XG_ACK_PROCESS_ERR		0x05U
 #define XPON_XG_STOCK_BWM_CHK_CTRL	0x00820000U
 
 static bool xgpon_stock_bwmap = true;
@@ -779,7 +783,7 @@ static int xpon_xg_apply_profile(struct airoha_xpon_dev *p, const u8 *b)
 
 static int xpon_xg_accept_assign_onu_id(struct airoha_xpon_dev *p, const u8 *b)
 {
-	u16 dst = get_unaligned_be16(b);
+	u16 dst = get_unaligned_be16(b) & XPON_XG_ONU_ID_MASK;
 	u16 onu_id = ((u16)(b[4] & 0x03U) << 8) | b[5];
 	int ret;
 
@@ -889,8 +893,15 @@ static void xpon_xg_dump_key_bank_unlocked(struct airoha_xpon_dev *p,
 
 static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 {
-	u16 dst = get_unaligned_be16(b);
+	u16 dst = get_unaligned_be16(b) & XPON_XG_ONU_ID_MASK;
 	bool xgspon = (p->mode == AIROHA_PON_XGSPON);
+	/*
+	 * G.987.3 Table 11.3.3.3 Ranging_Time control octet: 0000 00SP with
+	 * P (sign) = bit 1 and S (absolute) = bit 0.  The Airoha MAC and the
+	 * Nokia OLT wire it the other way round (S = bit 0, P = bit 1); this
+	 * matches the sirhello reference and is verified on the live OLT, so
+	 * the bit positions stay and only the names flip.
+	 */
 	bool absolute = !!(b[4] & BIT(0));
 	bool positive = !(b[4] & BIT(1));
 	u32 delay = get_unaligned_be32(b + 5);
@@ -1034,7 +1045,8 @@ static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 	}
 	writel(p->xg_eqd, p->xgpon + XPON_XG_EQD);
 
-	if (dst == p->onu_id && eqd) {
+	/* G.987.3: a directed Ranging_Time in O5 is always ACKed. */
+	if (dst == p->onu_id) {
 		ret = xpon_xg_send_ack(p, b[3], XPON_XG_ACK_OK);
 		dev_info(p->dev,
 			 "XG(S)-PON O5 Ranging_Time ACK queued (retrans=%u ret=%d seq=%u eqd=0x%08x ctrl=0x%02x)\n",
@@ -1049,7 +1061,7 @@ static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 
 static int xpon_xg_accept_alloc_id(struct airoha_xpon_dev *p, const u8 *b)
 {
-	u16 dst = get_unaligned_be16(b);
+	u16 dst = get_unaligned_be16(b) & XPON_XG_ONU_ID_MASK;
 	u16 alloc_id = ((u16)(b[4] & 0x3fU) << 8) | b[5];
 	u8 type = b[6];
 	int ch, free_ch = -1, ret = -EINVAL;
@@ -1119,7 +1131,10 @@ static int xpon_xg_accept_alloc_id(struct airoha_xpon_dev *p, const u8 *b)
 
 ack:
 	if (ret) {
-		xpon_xg_send_ack(p, b[3], XPON_XG_ACK_PROCESS_ERR);
+		/* Alloc-ID not found / no free T-CONT is a parameter error. */
+		xpon_xg_send_ack(p, b[3],
+				 (ret == -ENOENT || ret == -ENOSPC) ?
+				 XPON_XG_ACK_PARAM_ERR : XPON_XG_ACK_PROCESS_ERR);
 		return ret;
 	}
 	return xpon_xg_send_ack(p, b[3], XPON_XG_ACK_OK);
@@ -1166,7 +1181,7 @@ static void xpon_xg_retire_other_data_key(struct airoha_xpon_dev *p,
 static int xpon_xg_handle_key_control(struct airoha_xpon_dev *p, const u8 *b)
 {
 	static const u8 key_name[16] = "3141592653589793";
-	u16 dst = get_unaligned_be16(b);
+	u16 dst = get_unaligned_be16(b) & XPON_XG_ONU_ID_MASK;
 	u8 ctrl = b[5] & 0x01U;
 	u8 key_idx = b[6] & 0x03U;
 	u8 key_len = b[7];
@@ -1395,7 +1410,9 @@ void xpon_xg_handle_ploamd_unlocked(struct airoha_xpon_dev *p)
 			put_unaligned_be32(readl(p->xgpon + XPON_XG_PLOAMD_RDATA),
 					   b + i * 4);
 
-		dst = get_unaligned_be16(b);
+		/* G.987.3 11.2.1: the dst field is a 10-bit ONU-ID; the
+		 * upper 6 bits are reserved and must be ignored. */
+		dst = get_unaligned_be16(b) & XPON_XG_ONU_ID_MASK;
 
 		/* Hardware places the MIC verification verdict in byte 51 bit 0. */
 		if (!(b[XPON_XG_PLOAMD_BYTES - 1] & BIT(0))) {
@@ -1457,13 +1474,13 @@ void xpon_xg_handle_ploamd_unlocked(struct airoha_xpon_dev *p)
 			    dst == XPON_XG_BROADCAST_ONU_ID ||
 			    dst == XPON_XG_ALL_ONU_ID) {
 				/*
-				 * G.987.3 DeactivateONU: b[4] is the PLI code,
-				 * bytes 5..8 the reason payload.  Dump the MAC
+				 * G.987.3 DeactivateONU: octets 5-6 (b[4..5])
+				 * are the two-byte reason code.  Dump the MAC
 				 * TX counters before the reset path clears them.
 				 */
 				dev_info(p->dev,
-					 "XG(S)-PON DeactivateONU payload: seq=%u pli=0x%02x reason=%02x%02x%02x%02x mic=%02x burst=%u ack_ploamu=%u ploamu_tx=%u rx_ploamd=%u\n",
-					 b[3], b[4], b[5], b[6], b[7], b[8],
+					 "XG(S)-PON DeactivateONU payload: seq=%u reason=0x%02x%02x mic=%02x burst=%u ack_ploamu=%u ploamu_tx=%u rx_ploamd=%u\n",
+					 b[3], b[4], b[5],
 					 b[XPON_XG_PLOAMD_BYTES - 1],
 					 readl(p->xgpon + XPON_XG_TX_BURST_CNT),
 					 readl(p->xgpon + XPON_XG_TX_ACK_PLOAMU_CNT),
@@ -1477,14 +1494,29 @@ void xpon_xg_handle_ploamd_unlocked(struct airoha_xpon_dev *p)
 			}
 			break;
 		case XPON_PLOAM_MSG_DISABLE_SN:
-			if (b[4] == 0xffU &&
-			    (!xpon_xg_has_serial(p) ||
-			     memcmp(b + 5, p->auth.serial, 8) == 0)) {
-				xpon_xg_deactivate_unlocked(
-					p, XPON_PLOAM_MSG_DISABLE_SN, true);
-				ret = 0;
-			} else if ((b[4] == 0x00U || b[4] == 0x0fU) &&
-				   p->ploam_state == AIROHA_PLOAM_O7_EMERGENCY) {
+			/*
+			 * G.987.3 11.3.3.5 Disable_SN mode code (octet 5):
+			 * 0xFF = disable this ONU (serial in octets 5..12),
+			 * 0x0F = disable all ONUs (no serial field),
+			 * 0x00 = enable this ONU (serial in octets 5..12),
+			 * 0xF0 = enable all ONUs.  The enable codes only act
+			 * from O7.
+			 */
+			if (b[4] == 0xffU || b[4] == 0x0fU) {
+				if (b[4] == 0x0fU ||
+				    !xpon_xg_has_serial(p) ||
+				    memcmp(b + 5, p->auth.serial, 8) == 0) {
+					xpon_xg_deactivate_unlocked(
+						p, XPON_PLOAM_MSG_DISABLE_SN, true);
+					ret = 0;
+				} else {
+					ret = -EINVAL;
+				}
+			} else if ((b[4] == 0x00U || b[4] == 0xf0U) &&
+				   p->ploam_state == AIROHA_PLOAM_O7_EMERGENCY &&
+				   (b[4] == 0xf0U ||
+				    !xpon_xg_has_serial(p) ||
+				    memcmp(b + 5, p->auth.serial, 8) == 0)) {
 				xpon_xg_set_onu_state_unlocked(
 					p, XPON_XG_ACT_ST_O2_3);
 				ret = 0;
@@ -1496,7 +1528,7 @@ void xpon_xg_handle_ploamd_unlocked(struct airoha_xpon_dev *p)
 			if (p->ploam_state == AIROHA_PLOAM_O5_OPERATION &&
 			    dst == p->onu_id && b[2] != 0U) {
 				dev_info_ratelimited(p->dev,
-					"XG(S)-PON unsupported unicast PLOAMd msg=0x%02x seq=%u; replying ACK(0x04)\n",
+					"XG(S)-PON unsupported unicast PLOAMd msg=0x%02x seq=%u; replying ACK(0x03)\n",
 					b[2], b[3]);
 				ret = xpon_xg_send_ack(p, b[3],
 						       XPON_XG_ACK_UNKNOWN_MSG);
