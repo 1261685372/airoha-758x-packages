@@ -188,6 +188,8 @@ static int get_attr_string(const uint8_t *attrs, size_t len, uint16_t type, char
 	return airoha_nl_attr_get_string(&attr, out, cap);
 }
 
+static int resolve_family_optional(struct airoha_nl *nl, const char *name, uint16_t *family);
+
 static int resolve_family_checked(struct airoha_nl *nl, const char *name, uint16_t *family)
 {
 	int rc = airoha_nl_resolve_family(nl, name, family);
