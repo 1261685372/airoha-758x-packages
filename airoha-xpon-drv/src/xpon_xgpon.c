@@ -10,6 +10,7 @@
 #include <linux/delay.h>
 #include <linux/errno.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/netdevice.h>
@@ -601,6 +602,7 @@ static int xpon_xg_apply_profile(struct airoha_xpon_dev *p, const u8 *b)
 
 	if (!p->xg_tx_armed) {
 		p->xg_tx_armed = true;
+		p->xg_tx_arm_jiffies = jiffies;
 		xpon_xg_frontend_tx_unlocked(p, true);
 		dev_info(p->dev,
 			 "upstream TX enabled: profile %u live, group-1 keys armed, burst gate open\n",
@@ -715,6 +717,24 @@ static int xpon_xg_accept_ranging_time(struct airoha_xpon_dev *p, const u8 *b)
 		 * TX_SYNC_READY so the MAC latches EqD and the O5 state
 		 * before the ranging ACK is queued.
 		 */
+		/*
+		 * The host-DCL en7572 frontend needs ~220 ms after its
+		 * burst gate is armed to finish training its upstream TX
+		 * path; the OLT drops a ranging ACK queued before that
+		 * window closes. Park until the gate has been armed for a
+		 * quarter second, then poll MAC TX_SYNC_READY.
+		 */
+		{
+			unsigned long arm = READ_ONCE(p->xg_tx_arm_jiffies);
+			unsigned long target = arm + msecs_to_jiffies(250);
+			unsigned long rem;
+
+			if (arm && time_before(jiffies, target)) {
+				rem = jiffies_to_msecs(target - jiffies);
+				if (rem)
+					usleep_range(rem * 1000, rem * 1000 + 2000);
+			}
+		}
 		usleep_range(250, 400);
 		sync_ret = readl_poll_timeout(p->xgpon + XPON_XG_DBG_RESYNC,
 					      sync,

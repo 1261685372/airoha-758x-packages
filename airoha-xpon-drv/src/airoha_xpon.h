@@ -166,6 +166,7 @@ struct airoha_xpon_dev {
 	bool xg_profile_ready;
 	bool xg_keys_ready;
 	bool xg_tx_armed;	/* upstream burst gate open for this epoch */
+	unsigned long xg_tx_arm_jiffies;	/* when the gate was armed */
 	u8 xg_key_state;		/* 0=idle, 1=wait_confirm, 2=active */
 	u8 xg_pending_key_idx;		/* 1 or 2 */
 	u8 xg_active_key_idx;		/* 1 or 2 */
