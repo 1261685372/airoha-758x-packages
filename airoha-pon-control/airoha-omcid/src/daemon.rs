@@ -1051,7 +1051,7 @@ impl MibDb {
         }
         // Diagnostic cap: report only the first N chunks so the OLT-side MIB
         // walk limit can be probed without trimming the MIB (0 = unlimited).
-        let limit = self.identity.mib_upload_limit();
+        let limit = usize::from(self.identity.mib_upload_limit());
         if limit > 0 && self.snapshot.len() > limit {
             self.snapshot.truncate(limit);
         }
