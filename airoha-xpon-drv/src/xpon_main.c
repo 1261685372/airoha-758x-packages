@@ -556,7 +556,9 @@ static int xpon_dp_resolve_egress(const struct net_device *wan_dev,
 		return -ENOENT;
 	}
 	out->gem_or_llid = READ_ONCE(p->tconts[chosen].gem_or_llid);
-	out->tcont_channel = (u8)chosen;
+	out->tcont_channel = READ_ONCE(p->tconts[chosen].hw_ch);
+	if (!out->tcont_channel)
+		out->tcont_channel = (u8)chosen;
 	out->default_qid = READ_ONCE(p->tconts[chosen].default_qid) & 0x7;
 	out->ani_vid = READ_ONCE(p->tconts[chosen].outer_vid);
 	out->ani_tpid = READ_ONCE(p->tconts[chosen].ani_tpid) ?
@@ -1205,8 +1207,15 @@ static int xpon_ploam_assign_locked(struct airoha_xpon_dev *p, u16 alloc_id)
 
 static int xpon_ploam_deassign_locked(struct airoha_xpon_dev *p, u16 alloc_id)
 {
-	int ch, ret;
+	int ch, ret = -ENOENT;
 
+	/*
+	 * Every software slot sharing the Alloc-ID goes: a T-CONT profile
+	 * with several GEM ports keeps one sibling slot per GEM port, and
+	 * Deactivate_TCONT/Serial_Number retires the whole group.  Each
+	 * retirement promotes the next surviving sibling onto the hardware
+	 * entry, so the last one leaves it invalid.
+	 */
 	for (ch = 0; ch < 32; ch++) {
 		if (!READ_ONCE(p->tconts[ch].valid) ||
 		    READ_ONCE(p->tconts[ch].alloc_id) != alloc_id)
@@ -1216,9 +1225,9 @@ static int xpon_ploam_deassign_locked(struct airoha_xpon_dev *p, u16 alloc_id)
 			return ret;
 		xpon_netlink_event(p, AIROHA_XPON_EVENT_TCONT_RETIRED, ch,
 				   alloc_id);
-		return 0;
+		ret = 0;
 	}
-	return -ENOENT;
+	return ret;
 }
 
 /*
@@ -2455,6 +2464,19 @@ static netdev_tx_t xpon_netdev_start_xmit(struct sk_buff *skb,
 	t = xpon_find_tcont_locked_read(p, vid, oam, &ch);
 	if (!t)
 		goto drop;
+
+	/*
+	 * Data frames ride the canonical hardware slot of their Alloc-ID:
+	 * sibling slots sharing one T-CONT profile all steer to the single
+	 * queue that owns the BWmap grant (hw_ch).  OMCI is pinned to slot 0
+	 * in the branch below.
+	 */
+	if (!is_omci) {
+		u8 hw = READ_ONCE(t->hw_ch);
+
+		if (hw)
+			ch = hw;
+	}
 
 	/*
 	 * EPON selects LLID by QDMA channel index (SP_TAG must stay 0) and

@@ -34,6 +34,15 @@ struct airoha_xpon_tcont {
 	u8 default_qid;
 	u8 pbit_override;
 	u16 ani_tpid;
+	/*
+	 * Canonical hardware T-CONT slot carrying this slot's Alloc-ID.
+	 * The T-CONT table resolves BWmap grants by Alloc-ID, so sibling
+	 * slots sharing one Alloc-ID (a T-CONT profile with several GEM
+	 * ports) must all transmit through the single lowest-indexed slot
+	 * that owns the hardware entry.  Equal to the slot index for
+	 * canonical slots, EPON slots and Alloc-ID-less entries.
+	 */
+	u8 hw_ch;
 };
 
 /* Normalized p->ploam_state values:
