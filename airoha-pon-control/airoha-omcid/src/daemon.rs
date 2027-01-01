@@ -23,7 +23,7 @@ use crate::me::{
     CLASS_UNI_G, CLASS_VEIP, CLASS_VENDOR_350, CLASS_VENDOR_CUC_EXT_351,
     CLASS_VLAN_TAGGING_FILTER,
 };
-use crate::netlink::{open_event_client, wait_readable_fd, Attr, NetlinkClient};
+use crate::netlink::{open_event_client, wait_readable_fd, Attr, AttrList, NetlinkClient};
 use crate::omci::{
     mask_bit, OmciMessage, EXTENDED_MAX_CONTENT, MT_CREATE, MT_DELETE, MT_GET, MT_GET_ALL_ALARMS,
     MT_GET_CURRENT_DATA, MT_GET_NEXT, MT_MIB_RESET, MT_MIB_UPLOAD, MT_MIB_UPLOAD_NEXT, MT_SET,
@@ -248,35 +248,52 @@ pub fn xpon_get_tconts(
         client.request(family, uapi::XPON_CMD_GET_TCONTS, uapi::AIROHA_NL_VERSION, 0, &[])?;
     let mut out = Vec::new();
     for reply in replies {
-        let Ok(ch) = reply.attrs.u32(uapi::XPON_A_TCONT) else {
-            continue;
-        };
-        let valid = reply
-            .attrs
-            .u8(uapi::XPON_A_TCONT_VALID)
-            .map(|v| v != 0)
-            .unwrap_or(false);
-        let alloc_id = reply
-            .attrs
-            .u32(uapi::XPON_A_ALLOC_ID)
-            .unwrap_or(0) as u16;
-        let gem_or_llid = reply
-            .attrs
-            .u32(uapi::XPON_A_GEM_OR_LLID)
-            .unwrap_or(0) as u16;
-        let outer_vid = reply
-            .attrs
-            .u32(uapi::XPON_A_OUTER_VID)
-            .unwrap_or(0) as u16;
-        out.push(KernelTcontEntry {
-            channel: ch,
-            alloc_id,
-            gem_or_llid,
-            outer_vid,
-            valid,
-        });
+        out.extend(tcont_entries_from(&reply.attrs));
     }
     Ok(out)
+}
+
+/// Decode a little-endian netlink u32 payload, zero-padding short buffers.
+fn nl_u32(data: &[u8]) -> u32 {
+    let mut buf = [0u8; 4];
+    let n = data.len().min(4);
+    buf[..n].copy_from_slice(&data[..n]);
+    u32::from_le_bytes(buf)
+}
+
+/// Group the repeated per-slot attributes of one GET_TCONTS reply into
+/// entries.  The kernel packs all 32 T-CONT slots into a single reply and
+/// repeats one attribute of each kind per slot; `AttrList::raw` returns
+/// only the first match, so positional grouping is required to see slots
+/// 1..31.  A kernel that predates ALLOC_ID reporting omits that attribute
+/// entirely and yields alloc_id 0 for every slot.
+fn tcont_entries_from(attrs: &AttrList) -> Vec<KernelTcontEntry> {
+    let channels = attrs.raw_all(uapi::XPON_A_TCONT);
+    let allocs = attrs.raw_all(uapi::XPON_A_ALLOC_ID);
+    let gems = attrs.raw_all(uapi::XPON_A_GEM_OR_LLID);
+    let vids = attrs.raw_all(uapi::XPON_A_OUTER_VID);
+    let valids = attrs.raw_all(uapi::XPON_A_TCONT_VALID);
+    let has_alloc = allocs.len() == channels.len();
+    channels
+        .iter()
+        .enumerate()
+        .map(|(i, ch)| KernelTcontEntry {
+            channel: nl_u32(ch),
+            alloc_id: if has_alloc {
+                nl_u32(allocs[i]) as u16
+            } else {
+                0
+            },
+            gem_or_llid: gems.get(i).map(|v| nl_u32(v) as u16).unwrap_or(0),
+            outer_vid: vids.get(i).map(|v| nl_u32(v) as u16).unwrap_or(0),
+            valid: valids
+                .get(i)
+                .and_then(|v| v.first())
+                .copied()
+                .unwrap_or(0)
+                != 0,
+        })
+        .collect()
 }
 
 pub fn xpon_get_state(client: &mut NetlinkClient, family: u16) -> Result<XponState, Error> {
@@ -2758,6 +2775,58 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn get_tconts_groups_repeated_slot_attributes() {
+        fn push_attr(buf: &mut Vec<u8>, kind: u16, payload: &[u8]) {
+            let len = (4 + payload.len()) as u16;
+            buf.extend_from_slice(&len.to_le_bytes());
+            buf.extend_from_slice(&kind.to_le_bytes());
+            buf.extend_from_slice(payload);
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+        }
+        // Kernel packs every slot into one reply, interleaving one attribute
+        // of each kind per slot: (channel, alloc, gem, vid, valid).
+        let slots: [(u32, u32, u32, u32, u8); 3] = [
+            (0, 10, 10, 0, 1),
+            (1, 1064, 0, 0, 1),
+            (2, 1065, 0, 0, 1),
+        ];
+        let mut buf = Vec::new();
+        for &(ch, alloc, gem, vid, valid) in &slots {
+            push_attr(&mut buf, uapi::XPON_A_TCONT, &ch.to_le_bytes());
+            push_attr(&mut buf, uapi::XPON_A_ALLOC_ID, &alloc.to_le_bytes());
+            push_attr(&mut buf, uapi::XPON_A_GEM_OR_LLID, &gem.to_le_bytes());
+            push_attr(&mut buf, uapi::XPON_A_OUTER_VID, &vid.to_le_bytes());
+            push_attr(&mut buf, uapi::XPON_A_TCONT_VALID, &[valid]);
+        }
+        let attrs = AttrList::parse(&buf).expect("parse");
+        let entries = tcont_entries_from(&attrs);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].channel, 0);
+        assert_eq!(entries[0].alloc_id, 10);
+        assert_eq!(entries[1].channel, 1);
+        assert_eq!(entries[1].alloc_id, 1064);
+        assert!(entries[1].valid);
+        assert_eq!(entries[2].alloc_id, 1065);
+        assert!(entries[2].valid);
+
+        // A kernel without ALLOC_ID reporting omits the attribute entirely.
+        let mut buf2 = Vec::new();
+        for &(ch, _alloc, gem, vid, valid) in &slots {
+            push_attr(&mut buf2, uapi::XPON_A_TCONT, &ch.to_le_bytes());
+            push_attr(&mut buf2, uapi::XPON_A_GEM_OR_LLID, &gem.to_le_bytes());
+            push_attr(&mut buf2, uapi::XPON_A_OUTER_VID, &vid.to_le_bytes());
+            push_attr(&mut buf2, uapi::XPON_A_TCONT_VALID, &[valid]);
+        }
+        let attrs2 = AttrList::parse(&buf2).expect("parse");
+        let entries2 = tcont_entries_from(&attrs2);
+        assert_eq!(entries2.len(), 3);
+        assert_eq!(entries2[1].channel, 1);
+        assert_eq!(entries2[1].alloc_id, 0);
+    }
     use crate::identity::Identity;
     use crate::me::{VlanRule, CLASS_EXTENDED_VLAN, CLASS_VEIP};
     use crate::omci::{mask_bit, OmciMessage};
