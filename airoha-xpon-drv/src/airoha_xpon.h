@@ -86,6 +86,19 @@ struct airoha_xpon_hw_mib {
 	u32 prev_rx_multicast;
 };
 
+/*
+ * Per-T-CONT-slot software counters.  TX is accounted at the QDMA handoff
+ * on the canonical hardware slot the frame rides (hw_ch), matching the BWmap
+ * grant resolution; RX is accounted per GEM port from the RX callback meta.
+ * Guarded by p->mib_lock, the same lock the FE MIB accumulators use.
+ */
+struct airoha_xpon_tcont_stats {
+	u64 tx_packets[32];
+	u64 tx_bytes[32];
+	u64 rx_packets[32];
+	u64 rx_bytes[32];
+};
+
 struct airoha_xpon_dev {
 	struct device *dev;
 	struct net_device *netdev;
@@ -99,6 +112,7 @@ struct airoha_xpon_dev {
 	struct mutex lock;
 	spinlock_t mib_lock;
 	struct airoha_xpon_hw_mib hw_mib;
+	struct airoha_xpon_tcont_stats tcont_stats;
 	enum airoha_pon_mode mode;
 	u32 line_state;
 	u32 ploam_state;
@@ -286,6 +300,11 @@ struct airoha_xpon_tcont_snapshot {
 	u32 gem_or_llid;
 	u32 outer_vid;
 	u8 valid;
+	u8 hw_ch;	/* canonical hardware slot this entry's TX rides */
+	u64 tx_packets;	/* per-slot TX counters (canonical-queued traffic) */
+	u64 tx_bytes;
+	u64 rx_packets;	/* per-slot RX counters, attributed by GEM port */
+	u64 rx_bytes;
 };
 
 struct airoha_xpon_stats_snapshot {

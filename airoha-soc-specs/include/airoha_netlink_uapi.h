@@ -116,6 +116,7 @@ enum airoha_xpon_attr {
 	AIROHA_XPON_A_RX_POWER_01UW,   /* u32: 0.1 uW units (SFF-8472 native) */
 	AIROHA_XPON_A_TX_POWER_01UW,   /* u32: 0.1 uW units (SFF-8472 native) */
 	AIROHA_XPON_A_PBIT,            /* u8: upstream 802.1p priority bitmask (0xff = any) */
+	AIROHA_XPON_A_HW_CH,           /* u8: canonical hardware T-CONT slot (TX queue owner) */
 	__AIROHA_XPON_A_MAX,
 };
 #define AIROHA_XPON_A_MAX (__AIROHA_XPON_A_MAX - 1)

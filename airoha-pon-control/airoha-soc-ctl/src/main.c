@@ -818,9 +818,15 @@ static int cmd_xpon_auth(void)
 
 struct tcont_record {
 	uint32_t tcont;
+	uint32_t alloc_id;
 	uint32_t gem_or_llid;
 	uint32_t outer_vid;
 	uint8_t valid;
+	uint8_t hw_ch;
+	uint64_t tx_packets;
+	uint64_t tx_bytes;
+	uint64_t rx_packets;
+	uint64_t rx_bytes;
 	int have_tcont;
 };
 
@@ -853,6 +859,12 @@ static int tconts_cb(struct airoha_nl *nl, uint8_t cmd, uint8_t version,
 			out->records[out->current].have_tcont = 1;
 			rc = airoha_nl_attr_get_u32(&attr, &out->records[out->current].tcont);
 			break;
+		case AIROHA_XPON_A_ALLOC_ID:
+			if (out->current < 0)
+				goto malformed;
+			rc = airoha_nl_attr_get_u32(&attr,
+						    &out->records[out->current].alloc_id);
+			break;
 		case AIROHA_XPON_A_GEM_OR_LLID:
 			if (out->current < 0)
 				goto malformed;
@@ -869,6 +881,35 @@ static int tconts_cb(struct airoha_nl *nl, uint8_t cmd, uint8_t version,
 			if (out->current < 0)
 				goto malformed;
 			rc = airoha_nl_attr_get_u8(&attr, &out->records[out->current].valid);
+			break;
+		case AIROHA_XPON_A_HW_CH:
+			if (out->current < 0)
+				goto malformed;
+			rc = airoha_nl_attr_get_u8(&attr, &out->records[out->current].hw_ch);
+			break;
+		case AIROHA_XPON_A_TX_PACKETS:
+			if (out->current < 0)
+				goto malformed;
+			rc = airoha_nl_attr_get_u64(&attr,
+						    &out->records[out->current].tx_packets);
+			break;
+		case AIROHA_XPON_A_TX_BYTES:
+			if (out->current < 0)
+				goto malformed;
+			rc = airoha_nl_attr_get_u64(&attr,
+						    &out->records[out->current].tx_bytes);
+			break;
+		case AIROHA_XPON_A_RX_PACKETS:
+			if (out->current < 0)
+				goto malformed;
+			rc = airoha_nl_attr_get_u64(&attr,
+						    &out->records[out->current].rx_packets);
+			break;
+		case AIROHA_XPON_A_RX_BYTES:
+			if (out->current < 0)
+				goto malformed;
+			rc = airoha_nl_attr_get_u64(&attr,
+						    &out->records[out->current].rx_bytes);
 			break;
 		default:
 			rc = 0;
@@ -918,20 +959,30 @@ static int cmd_xpon_tconts(void)
 
 			if (i != 0)
 				putchar(',');
-			printf("{\"tcont\":%" PRIu32 ",\"gem_or_llid\":%" PRIu32
-			       ",\"outer_vid\":%" PRIu32 ",\"valid\":%s}",
-			       r->tcont, r->gem_or_llid, r->outer_vid,
-			       r->valid ? "true" : "false");
+			printf("{\"tcont\":%" PRIu32 ",\"alloc_id\":%" PRIu32
+			       ",\"gem_or_llid\":%" PRIu32 ",\"outer_vid\":%" PRIu32
+			       ",\"valid\":%s,\"hw_ch\":%" PRIu8
+			       ",\"tx_packets\":%" PRIu64 ",\"tx_bytes\":%" PRIu64
+			       ",\"rx_packets\":%" PRIu64 ",\"rx_bytes\":%" PRIu64 "}",
+			       r->tcont, r->alloc_id, r->gem_or_llid, r->outer_vid,
+			       r->valid ? "true" : "false", r->hw_ch,
+			       r->tx_packets, r->tx_bytes,
+			       r->rx_packets, r->rx_bytes);
 		}
 		fputs("]}\n", stdout);
 	} else {
-		printf("T-CONT  GEM/LLID  Outer-VID  Valid\n");
+		printf("T-CONT  Alloc-ID  GEM/LLID  Outer-VID  Valid  HW-Ch  TX pkts  TX bytes  RX pkts  RX bytes\n");
 		for (i = 0; i < result.count; i++) {
 			const struct tcont_record *r = &result.records[i];
 
-			printf("%6" PRIu32 "  %8" PRIu32 "  %9" PRIu32 "  %s\n",
-			       r->tcont, r->gem_or_llid, r->outer_vid,
-			       r->valid ? "yes" : "no");
+			printf("%6" PRIu32 "  %8" PRIu32 "  %8" PRIu32
+			       "  %9" PRIu32 "  %-5s  %5" PRIu8
+			       "  %8" PRIu64 "  %10" PRIu64
+			       "  %8" PRIu64 "  %10" PRIu64 "\n",
+			       r->tcont, r->alloc_id, r->gem_or_llid, r->outer_vid,
+			       r->valid ? "yes" : "no", r->hw_ch,
+			       r->tx_packets, r->tx_bytes,
+			       r->rx_packets, r->rx_bytes);
 		}
 		if (result.count == 0)
 			puts("(no T-CONT records reported)");

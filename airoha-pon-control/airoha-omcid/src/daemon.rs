@@ -105,6 +105,12 @@ pub struct KernelTcontEntry {
     pub gem_or_llid: u16,
     pub outer_vid: u16,
     pub valid: bool,
+    /// Per-slot TX/RX counters reported by the kernel (zero on kernels that
+    /// predate per-slot accounting).
+    pub tx_packets: u64,
+    pub tx_bytes: u64,
+    pub rx_packets: u64,
+    pub rx_bytes: u64,
 }
 
 /// A kernel T-CONT channel assignment planned for one unicast data path.
@@ -297,18 +303,31 @@ fn nl_u32(data: &[u8]) -> u32 {
     u32::from_le_bytes(buf)
 }
 
+/// Decode a little-endian netlink u64 payload, zero-padding short buffers.
+fn nl_u64(data: &[u8]) -> u64 {
+    let mut buf = [0u8; 8];
+    let n = data.len().min(8);
+    buf[..n].copy_from_slice(&data[..n]);
+    u64::from_le_bytes(buf)
+}
+
 /// Group the repeated per-slot attributes of one GET_TCONTS reply into
 /// entries.  The kernel packs all 32 T-CONT slots into a single reply and
 /// repeats one attribute of each kind per slot; `AttrList::raw` returns
 /// only the first match, so positional grouping is required to see slots
 /// 1..31.  A kernel that predates ALLOC_ID reporting omits that attribute
-/// entirely and yields alloc_id 0 for every slot.
+/// entirely and yields alloc_id 0 for every slot; a kernel that predates
+/// per-slot counters omits the TX/RX attributes and yields zero counters.
 fn tcont_entries_from(attrs: &AttrList) -> Vec<KernelTcontEntry> {
     let channels = attrs.raw_all(uapi::XPON_A_TCONT);
     let allocs = attrs.raw_all(uapi::XPON_A_ALLOC_ID);
     let gems = attrs.raw_all(uapi::XPON_A_GEM_OR_LLID);
     let vids = attrs.raw_all(uapi::XPON_A_OUTER_VID);
     let valids = attrs.raw_all(uapi::XPON_A_TCONT_VALID);
+    let tx_pkts = attrs.raw_all(uapi::XPON_A_TX_PACKETS);
+    let tx_bytes = attrs.raw_all(uapi::XPON_A_TX_BYTES);
+    let rx_pkts = attrs.raw_all(uapi::XPON_A_RX_PACKETS);
+    let rx_bytes = attrs.raw_all(uapi::XPON_A_RX_BYTES);
     let has_alloc = allocs.len() == channels.len();
     channels
         .iter()
@@ -328,6 +347,10 @@ fn tcont_entries_from(attrs: &AttrList) -> Vec<KernelTcontEntry> {
                 .copied()
                 .unwrap_or(0)
                 != 0,
+            tx_packets: tx_pkts.get(i).map(|v| nl_u64(v)).unwrap_or(0),
+            tx_bytes: tx_bytes.get(i).map(|v| nl_u64(v)).unwrap_or(0),
+            rx_packets: rx_pkts.get(i).map(|v| nl_u64(v)).unwrap_or(0),
+            rx_bytes: rx_bytes.get(i).map(|v| nl_u64(v)).unwrap_or(0),
         })
         .collect()
 }
@@ -2997,6 +3020,41 @@ mod tests {
         assert_eq!(entries2.len(), 3);
         assert_eq!(entries2[1].channel, 1);
         assert_eq!(entries2[1].alloc_id, 0);
+
+        // Per-slot counters ride the same positional grouping: TX/RX packets
+        // and bytes are decoded little-endian per slot, and a kernel without
+        // counter reporting simply yields zeros.
+        let counters: [(u64, u64, u64, u64); 2] = [
+            (100, 15000, 7, 896),
+            (0, 0, 42, 5040),
+        ];
+        let mut buf3 = Vec::new();
+        for (i, &(ch, _alloc, gem, vid, valid)) in slots.iter().enumerate() {
+            push_attr(&mut buf3, uapi::XPON_A_TCONT, &ch.to_le_bytes());
+            push_attr(&mut buf3, uapi::XPON_A_ALLOC_ID, &_alloc.to_le_bytes());
+            push_attr(&mut buf3, uapi::XPON_A_GEM_OR_LLID, &gem.to_le_bytes());
+            push_attr(&mut buf3, uapi::XPON_A_OUTER_VID, &vid.to_le_bytes());
+            push_attr(&mut buf3, uapi::XPON_A_TCONT_VALID, &[valid]);
+            if let Some(&(txp, txb, rxp, rxb)) = counters.get(i) {
+                push_attr(&mut buf3, uapi::XPON_A_TX_PACKETS, &txp.to_le_bytes());
+                push_attr(&mut buf3, uapi::XPON_A_TX_BYTES, &txb.to_le_bytes());
+                push_attr(&mut buf3, uapi::XPON_A_RX_PACKETS, &rxp.to_le_bytes());
+                push_attr(&mut buf3, uapi::XPON_A_RX_BYTES, &rxb.to_le_bytes());
+            }
+        }
+        let attrs3 = AttrList::parse(&buf3).expect("parse");
+        let entries3 = tcont_entries_from(&attrs3);
+        assert_eq!(entries3.len(), 3);
+        assert_eq!(entries3[0].tx_packets, 100);
+        assert_eq!(entries3[0].tx_bytes, 15000);
+        assert_eq!(entries3[0].rx_packets, 7);
+        assert_eq!(entries3[0].rx_bytes, 896);
+        assert_eq!(entries3[1].tx_packets, 0);
+        assert_eq!(entries3[1].rx_packets, 42);
+        assert_eq!(entries3[1].rx_bytes, 5040);
+        // Slot 2 has no counter attributes: zeros, no panic.
+        assert_eq!(entries3[2].tx_packets, 0);
+        assert_eq!(entries3[2].rx_bytes, 0);
     }
     use crate::identity::Identity;
     use crate::me::{VlanRule, CLASS_EXTENDED_VLAN, CLASS_VEIP};
@@ -3755,8 +3813,8 @@ mod tests {
             })
             .collect();
         let kernel = vec![
-            KernelTcontEntry { channel: 1, alloc_id: 1064, gem_or_llid: 0, outer_vid: 0, valid: true },
-            KernelTcontEntry { channel: 2, alloc_id: 1065, gem_or_llid: 0, outer_vid: 0, valid: true },
+            KernelTcontEntry { channel: 1, alloc_id: 1064, gem_or_llid: 0, outer_vid: 0, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 2, alloc_id: 1065, gem_or_llid: 0, outer_vid: 0, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
         ];
         let (plans, deferred) = plan_kernel_channels(&paths, &kernel, true);
         assert!(!deferred);
@@ -3778,6 +3836,10 @@ mod tests {
             gem_or_llid: 1126,
             outer_vid: 400,
             valid: true,
+            tx_packets: 0,
+            tx_bytes: 0,
+            rx_packets: 0,
+            rx_bytes: 0,
         }];
         let (plans, deferred) = plan_kernel_channels(&paths[..1], &synced, true);
         assert!(!deferred);
@@ -3787,11 +3849,11 @@ mod tests {
         // the exact slots are recognized as in sync even though ch1 also
         // matches the alloc_id of every path (idempotent reconcile).
         let programmed = vec![
-            KernelTcontEntry { channel: 1, alloc_id: 1064, gem_or_llid: 1126, outer_vid: 400, valid: true },
-            KernelTcontEntry { channel: 2, alloc_id: 1065, gem_or_llid: 0, outer_vid: 0, valid: true },
-            KernelTcontEntry { channel: 3, alloc_id: 1064, gem_or_llid: 1128, outer_vid: 431, valid: true },
-            KernelTcontEntry { channel: 4, alloc_id: 1064, gem_or_llid: 1129, outer_vid: 401, valid: true },
-            KernelTcontEntry { channel: 5, alloc_id: 1064, gem_or_llid: 1130, outer_vid: 461, valid: true },
+            KernelTcontEntry { channel: 1, alloc_id: 1064, gem_or_llid: 1126, outer_vid: 400, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 2, alloc_id: 1065, gem_or_llid: 0, outer_vid: 0, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 3, alloc_id: 1064, gem_or_llid: 1128, outer_vid: 431, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 4, alloc_id: 1064, gem_or_llid: 1129, outer_vid: 401, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 5, alloc_id: 1064, gem_or_llid: 1130, outer_vid: 461, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
         ];
         let (plans, deferred) = plan_kernel_channels(&paths, &programmed, true);
         assert!(!deferred);
@@ -3835,15 +3897,15 @@ mod tests {
         })
         .collect();
         let kernel = vec![
-            KernelTcontEntry { channel: 1, alloc_id: 1064, gem_or_llid: 1126, outer_vid: 400, valid: true },
-            KernelTcontEntry { channel: 2, alloc_id: 1065, gem_or_llid: 0, outer_vid: 0, valid: true },
-            KernelTcontEntry { channel: 3, alloc_id: 1064, gem_or_llid: 1128, outer_vid: 0, valid: true },
-            KernelTcontEntry { channel: 4, alloc_id: 1064, gem_or_llid: 1129, outer_vid: 401, valid: true },
-            KernelTcontEntry { channel: 5, alloc_id: 1064, gem_or_llid: 1130, outer_vid: 461, valid: true },
-            KernelTcontEntry { channel: 6, alloc_id: 1064, gem_or_llid: 1128, outer_vid: 0, valid: true },
-            KernelTcontEntry { channel: 7, alloc_id: 1064, gem_or_llid: 1130, outer_vid: 0, valid: true },
-            KernelTcontEntry { channel: 10, alloc_id: 1064, gem_or_llid: 2000, outer_vid: 100, valid: true },
-            KernelTcontEntry { channel: 12, alloc_id: 1064, gem_or_llid: 1126, outer_vid: 400, valid: false },
+            KernelTcontEntry { channel: 1, alloc_id: 1064, gem_or_llid: 1126, outer_vid: 400, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 2, alloc_id: 1065, gem_or_llid: 0, outer_vid: 0, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 3, alloc_id: 1064, gem_or_llid: 1128, outer_vid: 0, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 4, alloc_id: 1064, gem_or_llid: 1129, outer_vid: 401, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 5, alloc_id: 1064, gem_or_llid: 1130, outer_vid: 461, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 6, alloc_id: 1064, gem_or_llid: 1128, outer_vid: 0, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 7, alloc_id: 1064, gem_or_llid: 1130, outer_vid: 0, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 10, alloc_id: 1064, gem_or_llid: 2000, outer_vid: 100, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 12, alloc_id: 1064, gem_or_llid: 1126, outer_vid: 400, valid: false, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
         ];
         let plans = vec![
             ChannelPlan { path: paths[1].clone(), channel: 6, moved: true },

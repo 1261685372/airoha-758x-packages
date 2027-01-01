@@ -414,7 +414,16 @@ static int xpon_nl_get_tconts(struct sk_buff *skb, struct genl_info *info)
 		    nla_put_u32(msg, AIROHA_XPON_A_GEM_OR_LLID,
 				t[i].gem_or_llid) ||
 		    nla_put_u32(msg, AIROHA_XPON_A_OUTER_VID, t[i].outer_vid) ||
-		    nla_put_u8(msg, AIROHA_XPON_A_TCONT_VALID, t[i].valid)) {
+		    nla_put_u8(msg, AIROHA_XPON_A_TCONT_VALID, t[i].valid) ||
+		    nla_put_u8(msg, AIROHA_XPON_A_HW_CH, t[i].hw_ch) ||
+		    nla_put(msg, AIROHA_XPON_A_TX_PACKETS,
+			    sizeof(t[i].tx_packets), &t[i].tx_packets) ||
+		    nla_put(msg, AIROHA_XPON_A_TX_BYTES,
+			    sizeof(t[i].tx_bytes), &t[i].tx_bytes) ||
+		    nla_put(msg, AIROHA_XPON_A_RX_PACKETS,
+			    sizeof(t[i].rx_packets), &t[i].rx_packets) ||
+		    nla_put(msg, AIROHA_XPON_A_RX_BYTES,
+			    sizeof(t[i].rx_bytes), &t[i].rx_bytes)) {
 			nlmsg_free(msg);
 			return -EMSGSIZE;
 		}

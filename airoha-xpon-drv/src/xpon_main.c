@@ -958,13 +958,20 @@ int xpon_tconts_get(struct airoha_xpon_dev *p,
 	int i;
 
 	mutex_lock(&p->lock);
+	spin_lock(&p->mib_lock);
 	for (i = 0; i < 32; i++) {
 		out[i].channel = i;
 		out[i].alloc_id = p->tconts[i].alloc_id;
 		out[i].gem_or_llid = p->tconts[i].gem_or_llid;
 		out[i].outer_vid = p->tconts[i].outer_vid;
 		out[i].valid = p->tconts[i].valid ? 1 : 0;
+		out[i].hw_ch = p->tconts[i].hw_ch;
+		out[i].tx_packets = p->tcont_stats.tx_packets[i];
+		out[i].tx_bytes = p->tcont_stats.tx_bytes[i];
+		out[i].rx_packets = p->tcont_stats.rx_packets[i];
+		out[i].rx_bytes = p->tcont_stats.rx_bytes[i];
 	}
+	spin_unlock(&p->mib_lock);
 	mutex_unlock(&p->lock);
 	return 0;
 }
@@ -2478,6 +2485,12 @@ static netdev_tx_t xpon_netdev_start_xmit(struct sk_buff *skb,
 			ch = hw;
 	}
 
+	/* Per-slot TX accounting: frames ride the canonical slot's queue. */
+	spin_lock(&p->mib_lock);
+	p->tcont_stats.tx_packets[ch]++;
+	p->tcont_stats.tx_bytes[ch] += len;
+	spin_unlock(&p->mib_lock);
+
 	/*
 	 * EPON selects LLID by QDMA channel index (SP_TAG must stay 0) and
 	 * requires Ethernet frames (including short PPPoE PADI) padded to 60B.
@@ -2696,6 +2709,9 @@ static void xpon_rx_cb(struct sk_buff *skb, u32 meta0, u32 meta1, void *ctx)
 {
 	struct airoha_xpon_dev *p = ctx;
 	u32 mode;
+	u16 rx_gem = (u16)((meta0 >> 14) & 0xffffU);
+	bool is_oam = !!(meta0 & BIT(8));
+	u32 slot;
 
 	if (!p || !p->netdev)
 		return;
@@ -2705,18 +2721,40 @@ static void xpon_rx_cb(struct sk_buff *skb, u32 meta0, u32 meta1, void *ctx)
 		   READ_ONCE(p->netdev->stats.rx_bytes) + skb->len);
 
 	/*
+	 * Per-slot RX accounting: OMCI frames land on the OMCC slot; data
+	 * frames are attributed to the valid slot carrying their GEM port.
+	 * Frames without a matching GEM (e.g. EPON LLID steering) only count
+	 * at netdev level.
+	 */
+	mode = READ_ONCE(p->mode);
+	spin_lock(&p->mib_lock);
+	if (is_oam && p->omci_channel < 32 &&
+	    READ_ONCE(p->tconts[p->omci_channel].valid)) {
+		slot = p->omci_channel;
+		p->tcont_stats.rx_packets[slot]++;
+		p->tcont_stats.rx_bytes[slot] += skb->len;
+	} else if (!xpon_mode_is_epon(mode) && rx_gem) {
+		for (slot = 0; slot < 32; slot++) {
+			if (READ_ONCE(p->tconts[slot].valid) &&
+			    READ_ONCE(p->tconts[slot].gem_or_llid) == rx_gem) {
+				p->tcont_stats.rx_packets[slot]++;
+				p->tcont_stats.rx_bytes[slot] += skb->len;
+				break;
+			}
+		}
+	}
+	spin_unlock(&p->mib_lock);
+
+	/*
 	 * In GPON / XG(S)-PON modes, AN7581 QDMA1 delivers raw OMCI PDUs
 	 * without an Ethernet header; airoha_eth ran eth_type_trans() on the
 	 * first 14 bytes before notifying us. Wrap raw OMCI PDUs in a synthetic
 	 * 0x88e5 Ethernet header so airoha-omcid's AF_PACKET socket receives
 	 * them intact. EPON / 10G-EPON frames are never modified.
 	 */
-	mode = READ_ONCE(p->mode);
 	if (mode != AIROHA_PON_OFF && !xpon_mode_is_epon(mode) &&
 	    skb_mac_header_was_set(skb) &&
 	    (skb->data - skb_mac_header(skb)) == ETH_HLEN) {
-		bool is_oam = !!(meta0 & BIT(8));
-		u16 rx_gem = (u16)((meta0 >> 14) & 0xffffU);
 		u16 omcc = READ_ONCE(p->omci_gem_set) ?
 			   READ_ONCE(p->omci_gem) : READ_ONCE(p->onu_id);
 
