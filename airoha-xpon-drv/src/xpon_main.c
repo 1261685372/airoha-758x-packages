@@ -837,12 +837,14 @@ int xpon_tcont_bind(struct airoha_xpon_dev *p, u8 ch, u16 alloc_id,
 	/*
 	 * On GPON / XG(S)-PON, hardware T-CONT 0 holds the default OMCC
 	 * (alloc_id == onu_id). Map data Alloc-IDs into the existing PLOAM-
-	 * assigned slot (1..31) or allocate a free non-zero slot instead of
-	 * clobbering OMCC slot 0.
+	 * assigned slot (1..31) or a free non-zero slot only when the requested
+	 * channel cannot carry the path (see divert below); several GEM ports
+	 * may share ONE Alloc-ID and each keeps its own slot.
 	 */
 	if (is_itu && alloc_id != 0) {
 		u32 i;
 		int match = -1, free_slot = -1;
+		bool divert;
 
 		for (i = 1; i < 32; i++) {
 			if (READ_ONCE(p->tconts[i].valid) &&
@@ -853,12 +855,25 @@ int xpon_tcont_bind(struct airoha_xpon_dev *p, u8 ch, u16 alloc_id,
 			if (!READ_ONCE(p->tconts[i].valid) && free_slot < 0)
 				free_slot = (int)i;
 		}
-		if (match >= 0) {
-			ch = (u8)match;
-		} else if (ch == 0 && p->onu_id != 0 &&
-			   p->onu_id != XPON_XG_BROADCAST_ONU_ID &&
-			   alloc_id != p->onu_id && free_slot >= 0) {
-			ch = (u8)free_slot;
+		/*
+		 * Only divert when the requested channel cannot carry the path:
+		 * ch 0 (OMCC shadow) or a slot claimed by a DIFFERENT Alloc-ID.
+		 * A free or in-sync channel is honored as-is -- unconditionally
+		 * remapping to the Alloc-ID match would collapse every path of a
+		 * shared allocation onto one slot and the last SET_TCONT would
+		 * overwrite the earlier gem/vid bindings.
+		 */
+		divert = (ch == 0) ||
+			 (ch < 32 && READ_ONCE(p->tconts[ch].valid) &&
+			  READ_ONCE(p->tconts[ch].alloc_id) != alloc_id);
+		if (divert) {
+			if (match >= 0) {
+				ch = (u8)match;
+			} else if (ch == 0 && p->onu_id != 0 &&
+				   p->onu_id != XPON_XG_BROADCAST_ONU_ID &&
+				   alloc_id != p->onu_id && free_slot >= 0) {
+				ch = (u8)free_slot;
+			}
 		}
 	}
 
