@@ -3530,16 +3530,16 @@ mod tests {
                 .result(),
             Some(RESULT_SUCCESS)
         );
-        // Set T-CONT 0 Alloc-ID = 1024 and create ME 268 (11B required SBC, omitting optional attrs 9 & 10).
+        // Set T-CONT 0x8000 Alloc-ID = 1024 and create ME 268 (11B required SBC, omitting optional attrs 9 & 10).
         assert_eq!(
-            mib.handle_request(&OmciMessage::set(CLASS_T_CONT, 0, 0x74, mask_bit(1), &1024u16.to_be_bytes()))
+            mib.handle_request(&OmciMessage::set(CLASS_T_CONT, 0x8000, 0x74, mask_bit(1), &1024u16.to_be_bytes()))
                 .unwrap()
                 .result(),
             Some(RESULT_SUCCESS)
         );
         let mut gem_11b = Vec::new();
         gem_11b.extend_from_slice(&256u16.to_be_bytes()); // Port-ID 256
-        gem_11b.extend_from_slice(&0u16.to_be_bytes());   // T-CONT ptr 0
+        gem_11b.extend_from_slice(&0x8000u16.to_be_bytes()); // T-CONT ptr 0x8000 (scaffold slot 0)
         gem_11b.push(3);                                  // bidirectional
         gem_11b.extend_from_slice(&0u16.to_be_bytes());   // TM ptr
         gem_11b.extend_from_slice(&1u16.to_be_bytes());   // US TD ptr
