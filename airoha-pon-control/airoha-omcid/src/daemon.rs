@@ -438,7 +438,19 @@ pub struct ResolvedDataPath {
     pub alloc_id: u16,
     pub gem_id: u16,
     pub outer_vid: u16,
+    /// Upstream 802.1p priority bitmask (one bit per matched ME 130 mapper
+    /// entry).  Zero means "any" and is normalised to 0xff at the kernel
+    /// boundary.
+    pub pbit_mask: u8,
     pub multicast: bool,
+}
+
+/// Read a big-endian u16 attribute from a managed entity.
+fn attr_u16(entity: &ManagedEntity, idx: u8) -> Option<u16> {
+    entity
+        .get_attr(idx)
+        .filter(|b| b.len() >= 2)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -864,7 +876,7 @@ impl MibDb {
         for ordinal in 0..tcont_count {
             let instance = self.profile.instance_id(MeKind::TCont, ordinal);
             let mut tcont = ManagedEntity::new(CLASS_T_CONT, instance);
-            tcont.set_attr(1, vec![0x00, 0xff]); // default Alloc-ID before PLOAM assignment
+            tcont.set_attr(1, vec![0xff, 0xff]); // default Alloc-ID before PLOAM assignment
             tcont.set_attr(2, vec![1]);
             tcont.set_attr(3, vec![0]);
             self.entities.insert((CLASS_T_CONT, instance), tcont);
@@ -932,41 +944,52 @@ impl MibDb {
         self.entities.insert((CLASS_OMCI, 0), omci);
     }
 
-    /// Resolve full G.988 data paths (`268 -> 262 / 266 -> 130 / 47 -> 84 / 171`
-    /// plus multicast `281 / 309`) with single-GEM fallback when no VLAN rule exists.
+    /// Resolve the full G.988 data paths with the pbs05 provisioning-graph
+    /// walk: ME 262 Alloc-ID map -> ME 268 unicast candidates (direction 3)
+    /// -> ME 281 multicast candidates -> ME 130 pbit masks -> ME 47 bridge
+    /// ports (tp_type 3/5/6) -> ME 84 VLAN tagging pairing with cartesian
+    /// expansion, plus mapper / bare-GEM / multicast fallbacks.  `outer_vid`
+    /// 0 plays the role of pbs05's DATA_PATH_VLAN_ANY (untagged / any).
     pub fn resolve_provisioning(&self) -> (Vec<ResolvedDataPath>, ResolvedVlans) {
         let mut vlans = ResolvedVlans::default();
         let mut unicast_vids = BTreeSet::new();
         let mut multicast_vids = BTreeSet::new();
         let mut igmp_vids = BTreeSet::new();
 
-        // Collect VLANs from ME 84 (VLAN tagging filter) keyed by bridge port instance.
-        let mut port_vids: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
+        // Parse every ME 84 (VLAN tagging filter) once: keep the raw TCI list
+        // for bridge-port pairing below and collect all VLANs for the status
+        // report.
+        let mut filters: BTreeMap<u16, (u8, usize, Vec<u16>)> = BTreeMap::new();
         for ((cls, inst), entity) in &self.entities {
-            if *cls == CLASS_VLAN_TAGGING_FILTER {
-                let raw = entity.get_attr(1).unwrap_or(&[]);
-                let num = entity
-                    .get_attr(3)
-                    .and_then(|b| b.first())
-                    .copied()
-                    .unwrap_or(0) as usize;
-                let mut list = Vec::new();
-                for entry in raw.chunks_exact(2).take(num.min(12)) {
-                    let tci = u16::from_be_bytes([entry[0], entry[1]]);
-                    let vid = tci & 0x0fff;
-                    if vid != 0 && vid < 4095 {
-                        list.push(vid);
-                        unicast_vids.insert(vid);
-                    }
-                }
-                if !list.is_empty() {
-                    port_vids.insert(*inst, list);
+            if *cls != CLASS_VLAN_TAGGING_FILTER {
+                continue;
+            }
+            let op = entity.get_attr(2).and_then(|b| b.first()).copied().unwrap_or(0);
+            let count = entity
+                .get_attr(3)
+                .and_then(|b| b.first())
+                .copied()
+                .unwrap_or(0)
+                .min(12) as usize;
+            let raw = entity
+                .get_attr(1)
+                .map(|b| b.to_vec())
+                .unwrap_or_default();
+            let tcis: Vec<u16> = raw
+                .chunks_exact(2)
+                .take(count)
+                .map(|e| u16::from_be_bytes([e[0], e[1]]))
+                .collect();
+            for &tci in &tcis {
+                let vid = tci & 0x0fff;
+                if (1..4095).contains(&vid) {
+                    unicast_vids.insert(vid);
                 }
             }
+            filters.insert(*inst, (op, count, tcis));
         }
 
         // Collect VLANs from ME 171 (Extended VLAN tagging operation) rules.
-        let mut me171_vids: Vec<u16> = Vec::new();
         for ((cls, _), entity) in &self.entities {
             if *cls == CLASS_EXTENDED_VLAN {
                 if let Ok(ext) = ExtendedVlan::from_entity(entity) {
@@ -979,9 +1002,6 @@ impl MibDb {
                         ] {
                             if (1..4095).contains(&vid) {
                                 unicast_vids.insert(vid);
-                                if !me171_vids.contains(&vid) {
-                                    me171_vids.push(vid);
-                                }
                             }
                         }
                     }
@@ -1010,139 +1030,203 @@ impl MibDb {
             }
         }
 
-        // Build map: 802.1p mapper (ME 130) -> associated bridge port VIDs (ME 47 -> ME 84).
-        let mut mapper_to_vids: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
-        let mut gem_iw_to_vids: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
+        // ① T-CONT allocation map: ME 262 attr 1, 0xffff means unassigned.
+        let mut tcont_alloc: BTreeMap<u16, u16> = BTreeMap::new();
         for ((cls, inst), entity) in &self.entities {
-            if *cls == CLASS_MAC_BRIDGE_PORT_CFG {
-                let tp_type = entity.get_attr(3).and_then(|b| b.first()).copied().unwrap_or(0);
-                let tp_ptr = entity
-                    .get_attr(4)
-                    .filter(|b| b.len() >= 2)
-                    .map(|b| u16::from_be_bytes([b[0], b[1]]))
-                    .unwrap_or(0);
-                if let Some(vids) = port_vids.get(inst) {
-                    if tp_type == 3 {
-                        mapper_to_vids.entry(tp_ptr).or_default().extend(vids.iter().copied());
-                    } else if tp_type == 5 {
-                        gem_iw_to_vids.entry(tp_ptr).or_default().extend(vids.iter().copied());
-                    }
+            if *cls != CLASS_T_CONT {
+                continue;
+            }
+            if let Some(alloc) = attr_u16(entity, 1) {
+                if alloc != 0xffff {
+                    tcont_alloc.insert(*inst, alloc);
                 }
             }
         }
 
-        // Propagate 802.1p mapper (ME 130) pointers (attrs 2..=9) down to ME 266 GEM IW TPs.
-        for ((cls, inst), entity) in &self.entities {
-            if *cls == CLASS_DOT1P_MAPPER {
-                let vids = mapper_to_vids.get(inst).cloned().unwrap_or_default();
-                for prio_attr in 2u8..=9u8 {
-                    if let Some(b) = entity.get_attr(prio_attr).filter(|b| b.len() >= 2) {
-                        let iw_ptr = u16::from_be_bytes([b[0], b[1]]);
-                        if iw_ptr != 0 && iw_ptr != 0xffff && !vids.is_empty() {
-                            gem_iw_to_vids.entry(iw_ptr).or_default().extend(vids.iter().copied());
-                        }
-                    }
-                }
-            }
-        }
-
-        // Map GEM CTP instance -> VIDs via ME 266 (GEM IW TP).
-        let mut ctp_to_vids: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
-        for ((cls, inst), entity) in &self.entities {
-            if *cls == CLASS_GEM_IW_TP {
-                let ctp_ptr = entity
-                    .get_attr(1)
-                    .filter(|b| b.len() >= 2)
-                    .map(|b| u16::from_be_bytes([b[0], b[1]]))
-                    .unwrap_or(0);
-                let svc_ptr = entity
-                    .get_attr(3)
-                    .filter(|b| b.len() >= 2)
-                    .map(|b| u16::from_be_bytes([b[0], b[1]]))
-                    .unwrap_or(0);
-                let mut vids = gem_iw_to_vids.get(inst).cloned().unwrap_or_default();
-                if vids.is_empty() {
-                    if let Some(mv) = mapper_to_vids.get(&svc_ptr) {
-                        vids.extend(mv.iter().copied());
-                    }
-                }
-                if vids.is_empty() {
-                    // Nokia-style provisioning: ME 47 (MAC bridge port cfg)
-                    // references the service profile directly (tp_type 0x0b)
-                    // instead of a mapper / GEM IW TP chain, so no ME 130 or
-                    // ME 47 tp_type 3/5 pointer reaches this loop.  In that
-                    // layout ME 266 attr 3 (service profile ptr) equals the
-                    // ME 84 (VLAN tagging filter) instance that carries the
-                    // service VLANs, so fall back to that direct lookup.
-                    if let Some(pv) = port_vids.get(&svc_ptr) {
-                        vids.extend(pv.iter().copied());
-                    }
-                }
-                if !vids.is_empty() {
-                    ctp_to_vids.entry(ctp_ptr).or_default().extend(vids);
-                }
-            }
-        }
-
-        // Collect multicast GEM CTP instances from ME 281.
-        let mut mc_ctps = BTreeSet::new();
-        for ((cls, _), entity) in &self.entities {
-            if *cls == CLASS_MULTICAST_GEM_IW {
-                if let Some(b) = entity.get_attr(1).filter(|b| b.len() >= 2) {
-                    mc_ctps.insert(u16::from_be_bytes([b[0], b[1]]));
-                }
-            }
-        }
-
-        // Emit resolved data paths from ME 268 -> ME 262 T-CONT.
-        let mut paths = Vec::new();
+        // ② Unicast candidates from ME 268 (direction 3 only) plus the
+        //    GEM-id-by-entity map used by the multicast and mapper walks.
+        let mut gem_id_by_entity: BTreeMap<u16, u16> = BTreeMap::new();
+        let mut unicast_by_entity: BTreeMap<u16, ResolvedDataPath> = BTreeMap::new();
         for ((cls, inst), entity) in &self.entities {
             if *cls != CLASS_GEM_PORT_NETWORK_CTP {
                 continue;
             }
-            let gem_id = entity
-                .get_attr(1)
-                .filter(|b| b.len() >= 2)
-                .map(|b| u16::from_be_bytes([b[0], b[1]]))
-                .unwrap_or(0);
-            if gem_id == 0 {
+            let gem_id = attr_u16(entity, 1);
+            let tcont = attr_u16(entity, 2);
+            let dir = entity.get_attr(3).and_then(|b| b.first()).copied();
+            if let Some(gem_id) = gem_id {
+                gem_id_by_entity.insert(*inst, gem_id);
+            }
+            if let (Some(gem_id), Some(tcont), Some(3)) = (gem_id, tcont, dir) {
+                if let Some(&alloc_id) = tcont_alloc.get(&tcont) {
+                    unicast_by_entity.insert(
+                        *inst,
+                        ResolvedDataPath {
+                            alloc_id,
+                            gem_id,
+                            outer_vid: 0,
+                            pbit_mask: 0,
+                            multicast: false,
+                        },
+                    );
+                }
+            }
+        }
+
+        // ③ Multicast candidates from ME 281: attr 1 points at a GEM CTP;
+        //    that GEM carries downstream multicast on any VID / pbit.
+        let mut multicast_by_iwtp: BTreeMap<u16, ResolvedDataPath> = BTreeMap::new();
+        for ((cls, inst), entity) in &self.entities {
+            if *cls != CLASS_MULTICAST_GEM_IW {
                 continue;
             }
-            let tcont_ptr = entity
-                .get_attr(2)
-                .filter(|b| b.len() >= 2)
-                .map(|b| u16::from_be_bytes([b[0], b[1]]))
-                .unwrap_or(0);
-            let dir = entity.get_attr(3).and_then(|b| b.first()).copied().unwrap_or(3);
-            let is_mc = mc_ctps.contains(inst) || dir == 2;
-            let alloc_id = if is_mc {
-                0
-            } else {
-                self.entities
-                    .get(&(CLASS_T_CONT, tcont_ptr))
-                    .and_then(|t| t.get_attr(1))
-                    .filter(|b| b.len() >= 2)
-                    .map(|b| u16::from_be_bytes([b[0], b[1]]))
-                    .filter(|a| *a != 0 && *a != 0x00ff && *a != 0xffff)
-                    .unwrap_or(0)
+            let Some(ctp_entity) = attr_u16(entity, 1) else {
+                continue;
             };
-            let outer_vid = ctp_to_vids
-                .get(inst)
-                .and_then(|v| v.first().copied())
-                .or_else(|| if is_mc { multicast_vids.iter().next().copied() } else { me171_vids.first().copied() })
-                .unwrap_or(0);
-            paths.push(ResolvedDataPath {
-                alloc_id,
-                gem_id,
-                outer_vid,
-                multicast: is_mc,
-            });
+            let Some(&gem_id) = gem_id_by_entity.get(&ctp_entity) else {
+                continue;
+            };
+            multicast_by_iwtp.insert(
+                *inst,
+                ResolvedDataPath {
+                    alloc_id: u16::MAX,
+                    gem_id,
+                    outer_vid: 0,
+                    pbit_mask: u8::MAX,
+                    multicast: true,
+                },
+            );
+        }
+
+        // ④ 802.1p mapper (ME 130) attrs 2..9 point at GEM IW TPs (or a
+        //    direct GEM CTP entity) for P-bits 0..7; OR the pbit into the
+        //    per-(mapper, GEM) candidate.
+        let mut mapper_paths: BTreeMap<(u16, u16), ResolvedDataPath> = BTreeMap::new();
+        for ((cls, inst), entity) in &self.entities {
+            if *cls != CLASS_DOT1P_MAPPER {
+                continue;
+            }
+            for pbit in 0u8..8 {
+                let Some(pointer) = attr_u16(entity, pbit + 2) else {
+                    continue;
+                };
+                if pointer == 0xffff {
+                    continue;
+                }
+                let ctp_entity = self
+                    .entities
+                    .get(&(CLASS_GEM_IW_TP, pointer))
+                    .and_then(|e| attr_u16(e, 1))
+                    .unwrap_or(pointer);
+                if let Some(path) = unicast_by_entity.get(&ctp_entity) {
+                    let mapped =
+                        mapper_paths.entry((*inst, path.gem_id)).or_insert_with(|| path.clone());
+                    mapped.pbit_mask |= 1 << pbit;
+                }
+            }
+        }
+
+        // ⑤ MAC bridge port (ME 47): tp_type 3 resolves through an 802.1p
+        //    mapper, type 5 through a GEM IW TP, type 6 through a Multicast
+        //    GEM IW TP.  Each path ends at a GEM CTP.
+        let mut bridge_paths: BTreeMap<u16, Vec<ResolvedDataPath>> = BTreeMap::new();
+        for ((cls, inst), entity) in &self.entities {
+            if *cls != CLASS_MAC_BRIDGE_PORT_CFG {
+                continue;
+            }
+            let tp_type = entity.get_attr(3).and_then(|b| b.first()).copied();
+            let Some(pointer) = attr_u16(entity, 4) else {
+                continue;
+            };
+            let paths: Vec<ResolvedDataPath> = match tp_type {
+                Some(3) => mapper_paths
+                    .iter()
+                    .filter(|((mapper_id, _), _)| *mapper_id == pointer)
+                    .map(|(_, path)| path.clone())
+                    .collect(),
+                Some(5) => self
+                    .entities
+                    .get(&(CLASS_GEM_IW_TP, pointer))
+                    .and_then(|e| attr_u16(e, 1))
+                    .and_then(|ctp_entity| unicast_by_entity.get(&ctp_entity))
+                    .cloned()
+                    .into_iter()
+                    .collect(),
+                Some(6) => multicast_by_iwtp.get(&pointer).cloned().into_iter().collect(),
+                _ => Vec::new(),
+            };
+            if !paths.is_empty() {
+                bridge_paths.insert(*inst, paths);
+            }
+        }
+
+        // ⑥ A VLAN filter sharing the bridge-port instance selects the GEM
+        //    paths: tagging operations clone each path per VID (pbit default
+        //    0xff when unset), P-bit operations keep only matching priorities.
+        let mut data_paths: Vec<ResolvedDataPath> = Vec::new();
+        for (inst, paths) in bridge_paths {
+            let Some((op, _count, tcis)) = filters.get(&inst) else {
+                data_paths.extend(paths);
+                continue;
+            };
+            let before = data_paths.len();
+            for &tci in tcis {
+                match op {
+                    0x03 | 0x04 | 0x0f | 0x10 | 0x16 => {
+                        let vlan_id = tci & 0x0fff;
+                        if !(1..=4094).contains(&vlan_id) {
+                            continue;
+                        }
+                        for path in &paths {
+                            let mut path = path.clone();
+                            path.outer_vid = vlan_id;
+                            if path.pbit_mask == 0 {
+                                path.pbit_mask = u8::MAX;
+                            }
+                            data_paths.push(path);
+                        }
+                    }
+                    0x07 | 0x08 | 0x11 | 0x12 => {
+                        let pbit = ((tci >> 13) & 7) as u8;
+                        for path in &paths {
+                            if path.pbit_mask == 0 || path.pbit_mask & (1 << pbit) != 0 {
+                                let mut path = path.clone();
+                                path.pbit_mask = 1 << pbit;
+                                data_paths.push(path);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if data_paths.len() == before {
+                data_paths.extend(paths);
+            }
+        }
+
+        // ⑦ Fallbacks: no unicast path yet -> mapper candidates, then bare
+        //    GEM CTP candidates (single-GEM provisioning without bridges).
+        if !data_paths.iter().any(|path| !path.multicast) {
+            data_paths.extend(mapper_paths.into_values());
+        }
+        if !data_paths.iter().any(|path| !path.multicast) {
+            data_paths.extend(unicast_by_entity.into_values());
+        }
+        // ⑧ Class 281 activates its downstream GEM at creation time; add it
+        //    unless a bridge path already carries concrete VIDs for that GEM.
+        for path in multicast_by_iwtp.into_values() {
+            if !data_paths
+                .iter()
+                .any(|current| current.multicast && current.gem_id == path.gem_id)
+            {
+                data_paths.push(path);
+            }
         }
 
         vlans.unicast = unicast_vids.into_iter().collect();
         vlans.multicast = multicast_vids.into_iter().collect();
         vlans.igmp = igmp_vids.into_iter().collect();
-        (paths, vlans)
+        (data_paths, vlans)
     }
 
     /// Format a redacted human-readable MIB dump (omitting PSK, passwords, and keys).
@@ -2686,6 +2770,14 @@ impl DaemonRuntime {
                 Attr::u32(uapi::XPON_A_ALLOC_ID, u32::from(path.alloc_id)),
                 Attr::u32(uapi::XPON_A_GEM_OR_LLID, u32::from(path.gem_id)),
                 Attr::u32(uapi::XPON_A_OUTER_VID, u32::from(path.outer_vid)),
+                Attr::u8(
+                    uapi::XPON_A_PBIT,
+                    if path.pbit_mask == 0 {
+                        u8::MAX
+                    } else {
+                        path.pbit_mask
+                    },
+                ),
                 Attr::u8(uapi::XPON_A_TCONT_VALID, 1),
             ];
             if let Err(err) = self.control.request(
@@ -3499,11 +3591,11 @@ mod tests {
     }
 
     #[test]
-    fn resolve_provisioning_nokia_service_profile_vlan_fallback() {
-        // Nokia OLT: ME 47 references the service profile directly
-        // (tp_type 0x0b) instead of a mapper / GEM IW TP chain, so the VLAN
-        // association must fall back to ME 266 attr 3 (service profile ptr)
-        // matching the ME 84 tagging-filter instance number.
+    fn resolve_provisioning_nokia_bridge_mapper_vlan_chain() {
+        // Nokia OLT ground-truth shape: the ME 47 bridge port (tp_type 3)
+        // points at the 802.1p mapper, mapper attrs resolve through ME 266 to
+        // the GEM CTP, and the ME 84 tagging filter shares the bridge-port
+        // instance with operation 0x10 (tag pushing) carrying the service VID.
         let mut mib = MibDb::new(test_identity(), &crate::vendor::NOKIA_PROFILE, None);
         // T-CONT 0 with alloc-id 1064 (0x0428).
         let mut tcont = ManagedEntity::new(CLASS_T_CONT, 0);
@@ -3515,27 +3607,34 @@ mod tests {
         ctp.set_attr(2, vec![0, 0]);
         ctp.set_attr(3, vec![3]);
         mib.entities.insert((CLASS_GEM_PORT_NETWORK_CTP, 0xa), ctp);
-        // GEM IW TP 0x20 -> CTP 0xa, service profile ptr 0xc.
+        // GEM IW TP 0x20 -> CTP 0xa.
         let mut iw = ManagedEntity::new(CLASS_GEM_IW_TP, 0x20);
         iw.set_attr(1, 0x000au16.to_be_bytes().to_vec());
-        iw.set_attr(3, 0x000cu16.to_be_bytes().to_vec());
         mib.entities.insert((CLASS_GEM_IW_TP, 0x20), iw);
-        // VLAN tagging filter ME 84 instance 0xc holding VID 400 (TCI 0x0190).
+        // 802.1p mapper 0xc: P-bit 0 -> GEM IW TP 0x20.
+        let mut mapper = ManagedEntity::new(CLASS_DOT1P_MAPPER, 0xc);
+        mapper.set_attr(2, 0x0020u16.to_be_bytes().to_vec());
+        mib.entities.insert((CLASS_DOT1P_MAPPER, 0xc), mapper);
+        // VLAN tagging filter 0xc (same instance as the bridge port):
+        // operation 0x10, one entry, TCI 0x0190 (VID 400).
         let mut tf = ManagedEntity::new(CLASS_VLAN_TAGGING_FILTER, 0xc);
         tf.set_attr(1, vec![0x01, 0x90]);
+        tf.set_attr(2, vec![0x10]);
         tf.set_attr(3, vec![1]);
         mib.entities.insert((CLASS_VLAN_TAGGING_FILTER, 0xc), tf);
-        // MAC bridge port cfg ME 47 pointing at the service profile (tp_type 0x0b).
-        let mut bp = ManagedEntity::new(CLASS_MAC_BRIDGE_PORT_CFG, 0x30);
-        bp.set_attr(3, vec![0x0b]);
+        // MAC bridge port cfg 0xc: tp_type 3 (802.1p mapper), pointer 0xc.
+        let mut bp = ManagedEntity::new(CLASS_MAC_BRIDGE_PORT_CFG, 0xc);
+        bp.set_attr(3, vec![3]);
         bp.set_attr(4, 0x000cu16.to_be_bytes().to_vec());
-        mib.entities.insert((CLASS_MAC_BRIDGE_PORT_CFG, 0x30), bp);
+        mib.entities.insert((CLASS_MAC_BRIDGE_PORT_CFG, 0xc), bp);
 
         let (paths, vlans) = mib.resolve_provisioning();
         assert_eq!(paths.len(), 1);
         assert_eq!(paths[0].alloc_id, 0x0428);
         assert_eq!(paths[0].gem_id, 1126);
         assert_eq!(paths[0].outer_vid, 400);
+        assert_eq!(paths[0].pbit_mask, 1); // mapper P-bit 0
+        assert!(!paths[0].multicast);
         assert!(vlans.unicast.contains(&400));
     }
 
@@ -3550,6 +3649,7 @@ mod tests {
                 alloc_id: 1064,
                 gem_id: *gem,
                 outer_vid: *vid,
+                pbit_mask: u8::MAX,
                 multicast: false,
             })
             .collect();

@@ -303,7 +303,7 @@ int xpon_bosa_telemetry_01uw(struct airoha_xpon_dev *p,
 			     u32 *tx_power_01uw, u32 *rx_power_01uw);
 int xpon_bosa_set_tx_disable(struct airoha_xpon_dev *p, bool disable);
 int xpon_tcont_bind(struct airoha_xpon_dev *p, u8 ch, u16 alloc_id,
-		    u16 gem_or_llid, u16 outer_vid, bool valid);
+		    u16 gem_or_llid, u16 outer_vid, u8 pbit, bool valid);
 int xpon_omci_gem_set(struct airoha_xpon_dev *p, u16 gem);
 
 /* xpon_tcont.c -- all *_unlocked helpers expect p->lock to be held. */

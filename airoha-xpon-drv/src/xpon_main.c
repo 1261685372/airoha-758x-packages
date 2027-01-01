@@ -813,7 +813,7 @@ int xpon_auth_set(struct airoha_xpon_dev *p,
 }
 
 int xpon_tcont_bind(struct airoha_xpon_dev *p, u8 ch, u16 alloc_id,
-		    u16 gem_or_llid, u16 outer_vid, bool valid)
+		    u16 gem_or_llid, u16 outer_vid, u8 pbit, bool valid)
 {
 	bool is_itu;
 	int ret = 0;
@@ -880,7 +880,7 @@ int xpon_tcont_bind(struct airoha_xpon_dev *p, u8 ch, u16 alloc_id,
 	p->tconts[ch].alloc_id = alloc_id;
 	p->tconts[ch].gem_or_llid = gem_or_llid;
 	p->tconts[ch].outer_vid = outer_vid;
-	p->tconts[ch].pbit_override = 0xff;
+	p->tconts[ch].pbit_override = pbit;
 	p->tconts[ch].ani_tpid = 0x8100;
 	if (p->mode != AIROHA_PON_OFF) {
 		ret = xpon_tcont_hw_write_unlocked(p, ch, alloc_id,
