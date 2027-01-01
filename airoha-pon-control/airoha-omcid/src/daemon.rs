@@ -217,6 +217,42 @@ fn plan_kernel_channels(
     (plans, any_deferred)
 }
 
+/// Kernel T-CONT data slots left behind by earlier reconcile passes that no
+/// longer belong to any resolved path.
+///
+/// The two-pass reconcile can strand valid placeholder slots: before the OLT
+/// lands its ME 84 VLAN-tagging SETs, resolve_provisioning yields outer_vid 0
+/// unicast paths that plan onto the lowest free channels (3/5/7 on the Nokia
+/// XG-040G-MD); once the real VIDs resolve, those paths match by alloc_id and
+/// move to other channels, and nothing retires the vid-0 slots.  The kernel
+/// dump is taken before the SET_TCONT batch is sent, which is safe: a REPAIR
+/// plan target keeps its old gem/vid until the SET lands, and plan target
+/// channels are excluded explicitly.  `gem_or_llid != 0` keeps the PLOAM
+/// Assign_Alloc-ID slot (alloc 1065, empty GEM/VID) untouched.
+fn stale_kernel_channels(
+    kernel_tconts: &[KernelTcontEntry],
+    paths: &[ResolvedDataPath],
+    plans: &[ChannelPlan],
+) -> Vec<KernelTcontEntry> {
+    let referenced: BTreeSet<(u16, u16)> = paths
+        .iter()
+        .map(|p| (p.gem_id, p.outer_vid))
+        .collect();
+    let planned: BTreeSet<u32> = plans.iter().map(|p| p.channel).collect();
+    kernel_tconts
+        .iter()
+        .filter(|t| {
+            t.valid
+                && t.channel >= 1
+                && t.alloc_id != 0
+                && t.gem_or_llid != 0
+                && !planned.contains(&t.channel)
+                && !referenced.contains(&(t.gem_or_llid, t.outer_vid))
+        })
+        .cloned()
+        .collect()
+}
+
 pub fn xpon_get_bosa(client: &mut NetlinkClient, family: u16) -> Result<BosaOpticalSample, Error> {
     let replies = client.request(family, uapi::XPON_CMD_GET_BOSA, uapi::AIROHA_NL_VERSION, 0, &[])?;
     let reply = replies
@@ -2808,6 +2844,35 @@ impl DaemonRuntime {
                 ));
             }
         }
+        // GC sweep: retire valid data slots that no resolved path references
+        // and that are not plan targets of this pass (stale vid-0 placeholders
+        // from the pre-tagging first pass would otherwise linger forever).
+        for stale in stale_kernel_channels(&kernel_tconts, &paths, &plans) {
+            self.log(&format!(
+                "retiring stale T-CONT slot ch={} alloc={} gem={} vid={}",
+                stale.channel, stale.alloc_id, stale.gem_or_llid, stale.outer_vid
+            ));
+            let attrs = [
+                Attr::u32(uapi::XPON_A_TCONT, stale.channel),
+                Attr::u32(uapi::XPON_A_ALLOC_ID, u32::from(stale.alloc_id)),
+                Attr::u32(uapi::XPON_A_GEM_OR_LLID, u32::from(stale.gem_or_llid)),
+                Attr::u32(uapi::XPON_A_OUTER_VID, u32::from(stale.outer_vid)),
+                Attr::u8(uapi::XPON_A_PBIT, u8::MAX),
+                Attr::u8(uapi::XPON_A_TCONT_VALID, 0),
+            ];
+            if let Err(err) = self.control.request(
+                self.xpon_family,
+                uapi::XPON_CMD_SET_TCONT,
+                uapi::AIROHA_NL_VERSION,
+                0,
+                &attrs,
+            ) {
+                self.log(&format!(
+                    "SET_TCONT ch={} retire deferred: {err}",
+                    stale.channel
+                ));
+            }
+        }
         self.reconcile_needed = any_deferred;
     }
 
@@ -3744,5 +3809,58 @@ mod tests {
         assert_eq!(plans[0].channel, 1);
         assert_eq!(plans[1].channel, 2);
         assert!(!plans[0].moved && !plans[1].moved);
+    }
+
+    #[test]
+    fn stale_kernel_channels_retires_unreferenced_data_slots() {
+        // Real-VID paths (pass 2) plus one multicast path; the kernel dump is
+        // the pre-send shape after the buggy first pass: ch3/ch7 carry VID-0
+        // placeholders for GEM 1128/1130, ch2 is the PLOAM Assign_Alloc-ID
+        // slot (gem 0), ch6 is a REPAIR plan target that still holds its old
+        // gem/vid until the SET lands, ch10 carries the multicast GEM port.
+        let paths: Vec<ResolvedDataPath> = [
+            (1126u16, 400u16, false),
+            (1128, 431, false),
+            (1129, 401, false),
+            (1130, 461, false),
+            (2000, 100, true),
+        ]
+        .iter()
+        .map(|(gem, vid, mc)| ResolvedDataPath {
+            alloc_id: 1064,
+            gem_id: *gem,
+            outer_vid: *vid,
+            pbit_mask: u8::MAX,
+            multicast: *mc,
+        })
+        .collect();
+        let kernel = vec![
+            KernelTcontEntry { channel: 1, alloc_id: 1064, gem_or_llid: 1126, outer_vid: 400, valid: true },
+            KernelTcontEntry { channel: 2, alloc_id: 1065, gem_or_llid: 0, outer_vid: 0, valid: true },
+            KernelTcontEntry { channel: 3, alloc_id: 1064, gem_or_llid: 1128, outer_vid: 0, valid: true },
+            KernelTcontEntry { channel: 4, alloc_id: 1064, gem_or_llid: 1129, outer_vid: 401, valid: true },
+            KernelTcontEntry { channel: 5, alloc_id: 1064, gem_or_llid: 1130, outer_vid: 461, valid: true },
+            KernelTcontEntry { channel: 6, alloc_id: 1064, gem_or_llid: 1128, outer_vid: 0, valid: true },
+            KernelTcontEntry { channel: 7, alloc_id: 1064, gem_or_llid: 1130, outer_vid: 0, valid: true },
+            KernelTcontEntry { channel: 10, alloc_id: 1064, gem_or_llid: 2000, outer_vid: 100, valid: true },
+            KernelTcontEntry { channel: 12, alloc_id: 1064, gem_or_llid: 1126, outer_vid: 400, valid: false },
+        ];
+        let plans = vec![
+            ChannelPlan { path: paths[1].clone(), channel: 6, moved: true },
+            ChannelPlan { path: paths[2].clone(), channel: 8, moved: true },
+        ];
+
+        // ch3/ch7 are the stale vid-0 placeholders; ch1/ch4/ch5 are
+        // referenced, ch2 is the gem-0 PLOAM slot, ch6 is a live plan target,
+        // ch10 is referenced by the multicast path, ch12 is already invalid.
+        let stale = stale_kernel_channels(&kernel, &paths, &plans);
+        let stale: Vec<u32> = stale.iter().map(|t| t.channel).collect();
+        assert_eq!(stale, vec![3, 7]);
+
+        // Fully in sync (no plans): ch6 loses its plan-target protection and
+        // is retired too.
+        let stale = stale_kernel_channels(&kernel, &paths, &[]);
+        let stale: Vec<u32> = stale.iter().map(|t| t.channel).collect();
+        assert_eq!(stale, vec![3, 6, 7]);
     }
 }
