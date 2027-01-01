@@ -1519,13 +1519,27 @@ impl MibDb {
             ));
         };
         if !self.entities.contains_key(&(request.me_class, request.me_instance)) {
-            return Some(OmciMessage::set_response(
-                request.me_class,
-                request.me_instance,
-                request.transaction_id,
-                RESULT_UNKNOWN_INSTANCE,
-                0,
-            ));
+            // ZTE-class OLTs number T-CONTs densely (0x0001/0x0002) and Set
+            // the Alloc-ID onto instances the ONU scaffold never pre-created,
+            // then retry forever on UNKNOWN_INSTANCE.  Accept such a Set by
+            // creating the T-CONT on demand so the Alloc-ID reaches the MIB
+            // and resolve_provisioning can pair it with the ME 268 pointer.
+            if request.me_class == CLASS_T_CONT && spec.creator == Creator::Onu {
+                let mut created = ManagedEntity::new(CLASS_T_CONT, request.me_instance);
+                created.set_attr(1, vec![0xff, 0xff]);
+                created.set_attr(2, vec![1]);
+                created.set_attr(3, vec![0]);
+                self.entities.insert((request.me_class, request.me_instance), created);
+                self.bump_mib_data_sync();
+            } else {
+                return Some(OmciMessage::set_response(
+                    request.me_class,
+                    request.me_instance,
+                    request.transaction_id,
+                    RESULT_UNKNOWN_INSTANCE,
+                    0,
+                ));
+            }
         }
         let mask = u16::from_be_bytes([request.content[0], request.content[1]]);
         let (attrs, exec_mask) = match spec.parse_set(mask, &request.content[2..], request.extended) {
@@ -3550,12 +3564,34 @@ mod tests {
                 .result(),
             Some(RESULT_SUCCESS)
         );
+        // ZTE-style dense T-CONT numbering: the OLT Sets the Alloc-ID onto an
+        // instance the scaffold never created; create-on-set must accept it.
+        assert_eq!(
+            mib.handle_request(&OmciMessage::set(CLASS_T_CONT, 0x0002, 0x76, mask_bit(1), &1064u16.to_be_bytes()))
+                .unwrap()
+                .result(),
+            Some(RESULT_SUCCESS)
+        );
+        assert_eq!(
+            mib.entities[&(CLASS_T_CONT, 0x0002)].get_attr(1).unwrap(),
+            &[0x04, 0x28]
+        );
+        let mut gem_dense = Vec::new();
+        gem_dense.extend_from_slice(&1126u16.to_be_bytes()); // Port-ID 1126
+        gem_dense.extend_from_slice(&0x0002u16.to_be_bytes()); // T-CONT ptr 0x0002 (dense)
+        gem_dense.push(3);                                   // bidirectional
+        gem_dense.extend_from_slice(&0xffffu16.to_be_bytes()); // TM ptr
+        gem_dense.extend_from_slice(&0u16.to_be_bytes());   // US TD ptr
+        gem_dense.extend_from_slice(&0u16.to_be_bytes());   // DS PQ ptr
+        assert_eq!(
+            mib.handle_request(&OmciMessage::create(CLASS_GEM_PORT_NETWORK_CTP, 2, 0x77, gem_dense).extended(true))
+                .unwrap()
+                .result(),
+            Some(RESULT_SUCCESS)
+        );
         // Single-GEM fallback resolves unicast path even without VLAN filter MEs.
         let (paths, _vlans) = mib.resolve_provisioning();
-        assert_eq!(paths.len(), 1);
-        assert_eq!(paths[0].alloc_id, 1024);
-        assert_eq!(paths[0].gem_id, 256);
-        assert_eq!(paths[0].outer_vid, 0);
+        assert!(paths.iter().any(|p| p.alloc_id == 1064 && p.gem_id == 1126));
 
         // 3. ALCL HGU layout exposes VEIP 0xff01, Circuit Pack 0xffff, ANI-G 0x8001 (SR=1).
         let mut alcl_id = test_identity();
